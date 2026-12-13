@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# strawhats-sc: day-to-day commands for Security Command. Run on the Proxmox host as root.
+#   strawhats-sc status           versions, services, page health
+#   strawhats-sc logs             last lines of the runner and the page
+#   strawhats-sc update FILE      install a new release (FILE = security-command-X.Y.Z.tar.gz + its .sha256 next to it)
+#   strawhats-sc rollback         put back the version from before the last install
+#   strawhats-sc decoy create     make the decoy machine (LXC 120 "backup-server-old"); asks first
+#   strawhats-sc decoy status     is it running, last touches
+#   strawhats-sc decoy remove     delete it again (only ever deletes a container marked as the decoy)
+set -Eeuo pipefail
+umask 077
+WEB_VMID="${WEB_VMID:-100}"; WEB_IP="${WEB_IP:-192.168.1.101}"; WEB_PORT="${WEB_PORT:-8090}"
+LIB=/var/lib/strawhats-sc
+g=$'\e[32m'; r=$'\e[31m'; b=$'\e[1m'; n=$'\e[0m'
+[[ $EUID -eq 0 ]] || { echo "run as root"; exit 1; }
+gx() {
+  local out; out="$(qm guest exec "$WEB_VMID" --timeout "${2:-60}" -- sh -c "$1")" || return 1
+  python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.stdout.write(d.get("out-data","")); sys.exit(d.get("exitcode",1))' <<<"$out"
+}
+case "${1:-status}" in
+  status)
+    echo "${b}Security Command${n}"
+    echo "  installed : $(python3 -I -c 'import json;d=json.load(open("/var/lib/strawhats-sc/installed.json"));print(d["version"],"on",d["stamp"])' 2>/dev/null || echo unknown)"
+    echo "  runner    : $(systemctl is-active strawhats-runner) · $(grep -m1 -o 'VERSION = "[^"]*"' /usr/local/sbin/strawhats-runner.py | cut -d'"' -f2)"
+    h="$(gx "curl -s -m 4 http://$WEB_IP:$WEB_PORT/api/health" 2>/dev/null || true)"
+    echo "  page      : ${h:-no answer}"
+    echo "  web svc   : $(gx 'systemctl is-active security-command' 2>/dev/null || echo unknown)"
+    ;;
+  logs)
+    echo "${b}runner (host)${n}"; journalctl -u strawhats-runner -n 25 --no-pager
+    echo "${b}page (VM $WEB_VMID)${n}"; gx "journalctl -u security-command -n 25 --no-pager" || true
+    ;;
+  update)
+    f="${2:?usage: strawhats-sc update security-command-X.Y.Z.tar.gz}"
+    [[ -f "$f" && -f "$f.sha256" ]] || { echo "need $f and $f.sha256"; exit 1; }
+    ( cd "$(dirname "$f")" && sha256sum -c "$(basename "$f").sha256" ) || { echo "${r}checksum does not match: not installing${n}"; exit 1; }
+    t="$(mktemp -d)"; tar -xzf "$f" -C "$t"
+    d="$(find "$t" -maxdepth 1 -mindepth 1 -type d | head -1)"
+    "$d/install.sh"; rm -rf "$t"
+    ;;
+  rollback)
+    j="$LIB/installed.json"; [[ -f "$j" ]] || { echo "no install record: nothing to roll back"; exit 1; }
+    read -r stamp hb wb < <(python3 -I -c 'import json;d=json.load(open("/var/lib/strawhats-sc/installed.json"));print(d["stamp"],d["host_backup"],d["web_backup"])')
+    echo "Roll back the install from $stamp? The page goes back to the version before it (history is kept)."
+    read -r -p "[y/N] " a; [[ "$a" =~ ^[Yy]$ ]] || exit 0
+    gx "tar -tzf $wb >/dev/null && rm -rf /opt/security-command && tar -xzf $wb -C / && systemctl daemon-reload && systemctl restart security-command && echo ok" 120 >/dev/null && echo "  ${g}✓${n} VM $WEB_VMID web app restored from $wb"
+    install -m 700 "$hb/strawhats-runner.py" /usr/local/sbin/strawhats-runner.py
+    [[ -f "$hb/exporter.path" && -f "$hb/exporter.sh" ]] && install -m 755 "$hb/exporter.sh" "$(cat "$hb/exporter.path")" && echo "  ${g}✓${n} security exporter restored"
+    [[ -f "$hb/strawhats-runner.service" ]] && install -m 644 "$hb/strawhats-runner.service" /etc/systemd/system/strawhats-runner.service
+    systemctl daemon-reload; systemctl restart strawhats-runner && echo "  ${g}✓${n} runner restored from $hb"
+    python3 -I -c 'import json;d=json.load(open("/var/lib/strawhats-sc/installed.json"));p=d.get("previous");open("/var/lib/strawhats-sc/installed.json","w").write(json.dumps(p) if p else "{}")'
+    echo "${g}Rolled back.${n} Press Ctrl+F5 on security.lab."
+    ;;
+  decoy)
+    DID="${DECOY_ID:-120}"; DIP="${DECOY_IP:-192.168.1.120}"; BR="${DECOY_BRIDGE:-vmbr0}"; SHARE=/usr/local/share/strawhats-sc/decoy
+    MARK="STRAWHATS decoy (made by strawhats-sc). Nothing real here: any connection is suspicious."
+    case "${2:-status}" in
+      create)
+        pct status "$DID" >/dev/null 2>&1 && { echo "${r}ID $DID is already in use${n}: set DECOY_ID=<free id> and run again"; exit 1; }
+        if ping -c1 -W1 "$DIP" >/dev/null 2>&1 || ip neigh show "$DIP" | grep -q lladdr; then echo "${r}$DIP answers on the network${n}: set DECOY_IP=<free address> and run again"; exit 1; fi
+        GW="$(ip route | awk '/^default/{print $3; exit}')"; PFX="$(ip -o -4 addr show "$BR" | awk '{print $4}' | head -1 | cut -d/ -f2)"
+        # storage: the one your existing containers use most (12.0.1), not just the first in the list
+        ST="${DECOY_STORAGE:-$(for c in $(pct list 2>/dev/null | awk 'NR>1{print $1}'); do pct config "$c" 2>/dev/null | sed -n 's/^rootfs: \([^:]*\):.*/\1/p'; done | sort | uniq -c | sort -rn | awk '{print $2; exit}')}"
+        ST="${ST:-$(pvesm status --content rootdir 2>/dev/null | awk 'NR>1 && $3=="active"{print $1; exit}')}"
+        TPL="$(pveam list local 2>/dev/null | awk '/debian-1[23]-standard/{print $1}' | sort | tail -1)"
+        echo "${b}Decoy machine${n}"
+        echo "  container : $DID · hostname backup-server-old · 1 core · 128 MB · 2 GB on ${ST:-?}"
+        echo "  address   : $DIP/${PFX:-24} via ${GW:-?} on $BR"
+        echo "  template  : ${TPL:-none yet: will download the newest Debian standard template}"
+        echo "  firewall  : everything in is allowed and logged; nothing out (policy_out DROP) after setup"
+        echo "  ports     : 22 (tarpit) 80 443 8007 (fake backup login) 445 3389 5432"
+        [[ -n "$GW" && -n "$ST" ]] || { echo "${r}could not work out the gateway or storage${n}: set DECOY_STORAGE=… and run again"; exit 1; }
+        read -r -p "Create it now? [y/N] " a; [[ "$a" =~ ^[Yy]$ ]] || exit 0
+        if [[ -z "$TPL" ]]; then pveam update >/dev/null; T="$(pveam available --section system | awk '/debian-13-standard|debian-12-standard/{print $2}' | sort | tail -1)"
+          [[ -n "$T" ]] || { echo "${r}no Debian template available${n}"; exit 1; }; pveam download local "$T"; TPL="local:vztmpl/$T"; fi
+        # 12.0.1: normal file permissions for the create (this script's strict umask stops an unprivileged container
+        # from opening its own folder), Proxmox's own messages shown on failure, and no half-made leftovers
+        if ! out="$( (umask 022; pct create "$DID" "$TPL" --hostname backup-server-old --cores 1 --memory 128 --swap 0 --rootfs "$ST:2" --unprivileged 1 --onboot 1 \
+              --net0 "name=eth0,bridge=$BR,ip=$DIP/${PFX:-24},gw=$GW,firewall=1" --description "$MARK") 2>&1)"; then
+          echo "${r}Proxmox could not create the container:${n}"; printf '%s\n' "$out" | tail -6
+          [ -f "/etc/pve/lxc/$DID.conf" ] || rmdir "/var/lib/lxc/$DID/rootfs" "/var/lib/lxc/$DID" 2>/dev/null
+          exit 1
+        fi
+        echo "  ${g}✓${n} container $DID created"
+        pct start "$DID"; sleep 6
+        pct exec "$DID" -- sh -c 'command -v python3 >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-minimal >/dev/null; }'
+        pct exec "$DID" -- sh -c 'for s in ssh.socket ssh.service postfix.service; do systemctl disable --now $s 2>/dev/null; done; systemctl mask ssh.service ssh.socket >/dev/null 2>&1; true'
+        pct push "$DID" "$SHARE/decoy.py" /usr/local/sbin/decoy.py --perms 0755
+        pct push "$DID" "$SHARE/decoy.service" /etc/systemd/system/decoy.service --perms 0644
+        pct exec "$DID" -- sh -c 'systemctl daemon-reload && systemctl enable --now decoy.service >/dev/null 2>&1 && sleep 2 && systemctl is-active decoy.service'
+        printf '[OPTIONS]\nenable: 1\npolicy_in: ACCEPT\npolicy_out: DROP\nlog_level_in: info\n' > "/etc/pve/firewall/$DID.fw"
+        echo "  ${g}✓${n} decoy listening; outbound blocked by the Proxmox firewall"
+        echo "Next: in Security Command, Machines → LXC $DID → Review (it's expected), and exclude $DID from the backup job if you like."
+        ;;
+      status)
+        pct status "$DID" 2>/dev/null || { echo "no decoy (container $DID does not exist)"; exit 0; }
+        pct config "$DID" | grep -q "STRAWHATS decoy" || echo "${r}note: container $DID is not marked as the decoy${n}"
+        pct exec "$DID" -- sh -c 'systemctl is-active decoy.service; echo "touches logged: $(wc -l </var/log/decoy.log 2>/dev/null || echo 0)"; tail -n 5 /var/log/decoy.log 2>/dev/null' || true
+        ;;
+      remove)
+        pct config "$DID" 2>/dev/null | grep -q "STRAWHATS decoy" || { echo "${r}container $DID is not the decoy: not touching it${n}"; exit 1; }
+        read -r -p "Delete decoy container $DID? [y/N] " a; [[ "$a" =~ ^[Yy]$ ]] || exit 0
+        pct stop "$DID" 2>/dev/null || true; pct destroy "$DID" --purge 1; rm -f "/etc/pve/firewall/$DID.fw"; echo "  ${g}✓${n} decoy removed"
+        ;;
+      *) echo "usage: strawhats-sc decoy create|status|remove" ;;
+    esac
+    ;;
+  *) sed -n '2,10p' "$0" ;;
+esac

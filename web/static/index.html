@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Security Command · STRAWHATS</title>
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head><body>
+<div class="app">
+  <nav id="nav" aria-label="Main"></nav>
+  <main>
+    <div class="top">
+      <button class="burger" data-act="nav" aria-label="Menu">☰</button>
+      <div class="crumb" id="crumb"></div>
+      <button class="search" data-act="palette" aria-label="Search or run a command">⌕ <span>Search or run a command…</span><kbd>Ctrl K</kbd></button>
+      <button class="mm" id="mm" data-act="maint">Maintenance off</button>
+      <button class="lvl" id="lvl" data-go="threat">● Calm</button>
+      <button class="sess" id="sess" data-act="sess">🔒 Locked</button>
+    </div>
+    <div class="view" id="view"><div class="loading">Loading…</div></div>
+  </main>
+</div>
+<div class="ov" id="ov" data-act="close"></div>
+<aside class="drawer" id="drawer" aria-label="Details"></aside>
+<div class="modal" id="modal" role="dialog" aria-modal="true"></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<noscript>Security Command needs JavaScript.</noscript>
+<script src="/static/qr.js"></script>
+<script src="/static/lab3d.js"></script>
+<script src="/static/app.js"></script>
+</body></html>

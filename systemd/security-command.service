@@ -1,0 +1,46 @@
+[Unit]
+Description=STRAWHATS Security Command v11 (web app, no privileges)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=seccmd
+Group=seccmd
+WorkingDirectory=/opt/security-command
+ExecStart=/usr/bin/python3 -I /opt/security-command/sec_server.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+StateDirectory=security-command
+StateDirectoryMode=0750
+# sandbox: the app can only write its own state directory
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadOnlyPaths=/opt/security-command
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+MemoryMax=256M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

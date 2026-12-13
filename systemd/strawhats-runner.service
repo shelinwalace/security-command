@@ -1,0 +1,21 @@
+[Unit]
+Description=STRAWHATS runner v11 (the only part with power: allow-listed jobs, codes checked here)
+After=network-online.target pve-cluster.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/strawhats-runner.py
+Restart=always
+RestartSec=10
+UMask=0077
+PrivateTmp=yes
+# root is needed for pct/qm, but nothing more exotic
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

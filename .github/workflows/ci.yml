@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python compiles
+        run: python3 -m py_compile web/sec_server.py runner/strawhats-runner.py decoy/decoy.py tests/*.py
+
+      - name: JavaScript syntax
+        run: for f in web/static/*.js; do node --check "$f" && echo "ok $f"; done
+
+      - name: Shell scripts (bash -n, shellcheck errors only)
+        run: |
+          for f in install.sh strawhats-sc runner/strawhats-security-export.sh; do bash -n "$f" && echo "ok $f"; done
+          shellcheck -S error install.sh strawhats-sc runner/strawhats-security-export.sh
+
+      - name: Example config is valid JSON
+        run: jq empty web/config.example.json
+
+      - name: Demo server starts and answers
+        run: |
+          cd web && cp config.example.json config.json
+          STATE_DIRECTORY="$RUNNER_TEMP" python3 sec_server.py --demo & sleep 8
+          curl -sf http://127.0.0.1:8090/api/health | tee /dev/stderr | grep -q '"ok":true'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/api/state)" = 401   # locked: no data
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
