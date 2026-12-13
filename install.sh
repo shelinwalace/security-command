@@ -139,7 +139,8 @@ for i in $(seq 1 30); do
 done
 [[ $up -eq 1 ]] || { warn "page did not come up as $VERSION: last answer: ${h:-none}"; gx "journalctl -u security-command -n 15 --no-pager" 30 || true; false; }
 ok "page $VERSION is up"
-for f in $(ls "$HERE/web/static"); do
+for p in "$HERE"/web/static/*; do
+  f="$(basename "$p")"
   c="$(gx "curl -s -o /dev/null -w '%{http_code}' http://$WEB_IP:$WEB_PORT/static/$f" 30 || true)"
   [[ "$f" == wall.html || "$f" == index.html || "$c" == 200 ]] || { warn "page file $f answers ${c:-nothing}"; false; }
 done
