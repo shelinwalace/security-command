@@ -557,7 +557,7 @@ async function runJob(type, params, opts = {}) {
       if (!opts.quiet || j.status !== 'done') toast(j.status === 'done' ? `Done: ${label}${j.result && j.result.live === false ? ' (dry run: the module is not live)' : ''}` : `${j.status === 'rejected' ? 'Refused' : 'Failed'}: ${label}${err ? ' · ' + err : ''}`, j.status === 'done' ? 'ok' : 'bad', j.id);
       if (err && /locked/.test(err)) { ME.unlocked_until = 0; drawTop(); }
       Object.keys(CACHE).forEach(k => k.startsWith('_') || delete CACHE[k]);
-      refresh(true);
+      refresh(true); setTimeout(() => refresh(false), 5000); setTimeout(() => refresh(false), 12000);   // 12.0.2: pick up the runner's quick report
     });
   } catch (e) { toast(e.message, 'bad'); if (e.status === 401) { ME.unlocked_until = 0; drawTop(); } }
 }

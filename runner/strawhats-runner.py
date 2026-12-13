@@ -12,7 +12,7 @@ Modes per module live in /etc/strawhats-runner/config.json: off | dry | live.
 """
 import base64, hashlib, hmac, json, os, re, secrets, shutil, struct, subprocess, sys, threading, time
 import calendar, ipaddress, socket, ssl, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
-VERSION = "12.0.1"
+VERSION = "12.0.2"
 
 ETC = os.environ.get("RUNNER_ETC", "/etc/strawhats-runner")
 CONF_FILE = os.path.join(ETC, "config.json")
@@ -1679,8 +1679,13 @@ def run_autopatch(force=False):
     RSTATE["autopatch_last"] = report; save_rstate()
 
 
-def inventory():
+def inventory(collect=True):
     gs = guests()
+    if collect: collect_all(gs)
+    return build_inventory(gs)
+
+
+def collect_all(gs):
     if time.time() - PKGS["time"] > CONF["packages_minutes"] * 60:
         collect_packages(gs)
     if CONF["modes"]["network"] != "off" and time.time() - NET["time"] > CONF["network_scan_minutes"] * 60:
@@ -1710,6 +1715,9 @@ def inventory():
     except Exception as e: print("v11 collectors:", str(e)[:200], flush=True)
     try: collect_v12(gs)
     except Exception as e: print("v12 collectors:", str(e)[:200], flush=True)
+
+
+def build_inventory(gs):
     b = backups()
     keys_known = RSTATE.get("known_keys", {})
     for k_ in KEYS["keys"]: k_["known_as"] = keys_known.get(k_["fp"])
@@ -2125,6 +2133,7 @@ def execute(job):
             if gid not in gs: raise RuntimeError("guest not found (the host's keys are removed by hand: /etc/pve/priv/authorized_keys)")
             log(f"remove key {fp} from guest {gid}" + ("" if live else " (DRY RUN)"))
             res = {"out": in_guest(gid, gs[gid]["type"], KEY_RM % fp, log, timeout=60).strip()[-200:]} if live else {}
+            if live: KEYS["keys"] = [k for k in KEYS["keys"] if not (k.get("fp") == fp and str(k.get("where")) == gid)]
             KEYS["time"] = 0
         elif t == "passkey_register":
             res = job_passkey_register(p, log, live)
@@ -2198,6 +2207,8 @@ def execute(job):
                 for k in (cur_keys if key == "ALL" else {key}):
                     if k in INTEG["files"]: base[k] = INTEG["files"][k]
                     else: base.pop(k, None)
+                done_ = cur_keys if key == "ALL" else {key}
+                INTEG["changes"] = [c for c in INTEG["changes"] if c["key"] not in done_]
                 save_rstate(); INTEG["time"] = 0
             res = {"accepted": key}
         elif t == "autopatch_now":
@@ -2300,6 +2311,21 @@ def sweeper():
         INV_NOW.clear()
 
 
+QUICK_LOCK = threading.Lock()
+
+
+def quick_push():
+    """12.0.2: right after a job, send the page an inventory built from what the runner already knows
+    (no slow scans), so approved / named / removed items update within seconds, not at the next sweep."""
+    if not QUICK_LOCK.acquire(blocking=False): return
+    try:
+        api("/api/runner/inventory", inventory(collect=False), timeout=30)
+    except Exception as e:
+        print("quick report:", _clean_err(e)[:200], flush=True)
+    finally:
+        QUICK_LOCK.release()
+
+
 def decoy_watch():
     """12.0.1: a decoy touch reaches the page within ~20 s instead of waiting for the slow sweep."""
     seen = None
@@ -2337,7 +2363,9 @@ def main():
             ssh_watchdog()
             for job in pl.get("jobs", []):
                 execute(job)
-                INV_NOW.set()                 # refresh the page's view soon after a change
+                if job.get("type") not in ("ip_lookup",):
+                    threading.Thread(target=quick_push, daemon=True).start()   # page updates in seconds
+                INV_NOW.set()                 # full refresh soon after a change
         except Exception as e:
             print("runner loop:", _clean_err(e)[:200], flush=True)
         time.sleep(3)

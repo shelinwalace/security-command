@@ -149,3 +149,25 @@ import re as _re
 check("successful unlock/lock/passkey jobs not in the activity feed (wrong codes still are)", not _re.search(r'"(unlock|lock|passkey_register)[^"]*→ done"', evtxt), _re.findall(r'"(?:unlock|lock)[^"]*"', evtxt)[:3])
 au = json.dumps(get("/api/v1/audit")["rows"])
 check("no passkey registration data in the audit text", "att=" not in au and "challenge=" not in au)
+
+# ---------------- 12.0.2: changes show within seconds ----------------
+inv = get("/api/inventory")["inventory"]
+dev = next((d for d in (inv.get("network") or {}).get("devices", []) if not d.get("known")), None)
+if dev:
+    s, r = post("/api/v1/jobs", {"type": "known_device", "params": {"mac": dev["mac"], "name": "Test name"}, "code": (time.sleep(31 - time.time() % 30), code())[1]}, csrf); wait(r["id"]); t0 = time.time()
+    seen = None
+    for _ in range(20):
+        d2 = next((d for d in get("/api/inventory")["inventory"]["network"]["devices"] if d["mac"] == dev["mac"]), {})
+        if d2.get("known"): seen = time.time() - t0; break
+        time.sleep(1)
+    check("named device shows as known within 15 s", seen is not None and seen < 15, seen and round(seen, 1))
+ch = (inv.get("integrity") or {}).get("changes") or []
+if ch:
+    k = ch[0]["key"]; s, r = post("/api/v1/jobs", {"type": "accept_change", "params": {"key": k}, "code": (time.sleep(31 - time.time() % 30), code())[1]}, csrf); wait(r["id"]); t0 = time.time()
+    gone = None
+    for _ in range(20):
+        if k not in [c["key"] for c in get("/api/inventory")["inventory"]["integrity"]["changes"]]: gone = time.time() - t0; break
+        time.sleep(1)
+    check("approved change disappears within 15 s", gone is not None and gone < 15, gone and round(gone, 1))
+else:
+    print("(no integrity changes in the demo data to approve)")

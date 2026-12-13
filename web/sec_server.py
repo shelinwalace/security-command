@@ -6,7 +6,7 @@ It has no power of its own: every change is a job that the host runner checks an
 Run with --demo to use built-in sample data (no Prometheus, Loki or runner needed).
 """
 import base64, hashlib, hmac, ipaddress, json, os, re, secrets, sqlite3, sys, threading, time, urllib.parse, urllib.request
-VERSION = "12.0.1"
+VERSION = "12.0.2"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))

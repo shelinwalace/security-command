@@ -27,8 +27,8 @@
 - **Wall** (`/wall`): random revocable key, home network only, read-only data, strict CSP, no referrer.
 - **Decoy** container: outbound blocked by the Proxmox firewall; `strawhats-sc decoy remove` only deletes a container marked as the decoy.
 
-## Test results v12.0.1 (13 Dec 2026, demo server + fake Proxmox)
-- API + attack checks: see `tests/api_test.py` (80 checks incl. lock gating, wall keys, quarantine, lockdown, SSH auto-revert, tarpit, threat levels).
+## Test results v12.0.2 (13 Dec 2026, demo server + fake Proxmox)
+- API + attack checks: see `tests/api_test.py` (82 checks incl. lock gating, wall keys, quarantine, lockdown, SSH auto-revert, tarpit, threat levels).
 - Browser: `tests/ui_v12.py` (34 checks: lock screen, code unlock, passkey register + unlock with Chrome's virtual authenticator, phone approval from a second device, every new page, wall at 4K with no CSP errors).
 
 ## Test results (12 Dec 2026, demo server + fake Proxmox)

@@ -1,4 +1,4 @@
-# Security Command 12.0.1: install and set-up guide
+# Security Command 12.0.2: install and set-up guide
 
 Every block starts with the machine it runs on. Do the parts in order. Parts 1–3 are needed; parts 4–9 switch on optional features one at a time, whenever you like.
 
@@ -8,29 +8,29 @@ Every block starts with the machine it runs on. Do the parts in order. Parts 1�
 
 **Mac (Terminal, in the folder where you downloaded the two files):**
 ```bash
-scp security-command-12.0.1.tar.gz security-command-12.0.1.tar.gz.sha256 root@192.168.1.100:/root/
+scp security-command-12.0.2.tar.gz security-command-12.0.2.tar.gz.sha256 root@192.168.1.100:/root/
 ```
 
 **Proxmox host (SSH as root):**
 ```bash
-cd /root && strawhats-sc update security-command-12.0.1.tar.gz
+cd /root && strawhats-sc update security-command-12.0.2.tar.gz
 ```
-It checks the checksum, backs up 11.0.1, installs the page on VM 100 and the runner on the host, and checks both come up as 12.0.1. If any step fails it puts 11.0.1 back by itself.
+It checks the checksum, backs up 11.0.1, installs the page on VM 100 and the runner on the host, and checks both come up as 12.0.2. If any step fails it puts 11.0.1 back by itself.
 
 Expected at the end:
 ```
-✓ page 12.0.1 is up
+✓ page 12.0.2 is up
 ✓ all 9 page files served
-✓ runner 12.0.1 active (your modes unchanged; playbooks start in Ask first)
+✓ runner 12.0.2 active (your modes unchanged; playbooks start in Ask first)
 ✓ strawhats-sc installed (status · rollback · update · logs · decoy)
-Security Command 12.0.1 is installed.
+Security Command 12.0.2 is installed.
 ```
 
 **Proxmox host: check (separate paste):**
 ```bash
 strawhats-sc status
 ```
-Expected: `installed : 12.0.1`, `runner : active · 12.0.1`, `page : {"ok":true,"version":"12.0.1"}`.
+Expected: `installed : 12.0.2`, `runner : active · 12.0.2`, `page : {"ok":true,"version":"12.0.2"}`.
 
 **If anything looks wrong (Proxmox host):** `strawhats-sc rollback` puts 11.0.1 back (history is kept).
 
