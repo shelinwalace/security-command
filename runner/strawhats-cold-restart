@@ -1,0 +1,13 @@
+#!/bin/sh
+# Security Command: turn every host restart into a cold power cycle through the BMC.
+# This board can freeze in its start-up checks (POST) after a warm restart; a cold power cycle always works.
+# systemd-shutdown runs this as the very last step: every filesystem is already unmounted or read-only and synced.
+# Turn it off with:  rm /etc/strawhats-runner/cold-restart   (restarts are then warm again)
+[ "$1" = "reboot" ] || exit 0
+[ -e /etc/strawhats-runner/cold-restart ] || exit 0
+[ -x /usr/bin/ipmitool ] || exit 0
+sync
+if /usr/bin/timeout 10 /usr/bin/ipmitool chassis power cycle >/dev/null 2>&1; then
+    sleep 30          # the BMC cuts the power within a few seconds; if it does not, fall back to the normal warm restart
+fi
+exit 0

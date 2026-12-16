@@ -117,7 +117,9 @@ python3 -I - \"$WEB_DIR/config.json\" \"\$T/config.example.json\" <<'PY'
 import json, sys
 cur, new = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 for k, v in new.items():
-    cur.setdefault(k, v)
+    if k not in cur: cur[k] = v
+    elif isinstance(v, dict) and isinstance(cur[k], dict):
+        for k2, v2 in v.items(): cur[k].setdefault(k2, v2)     # new machines/links get their defaults; yours are kept
 open(sys.argv[1] + '.new', 'w').write(json.dumps(cur, indent=2))
 PY
 install -o root -g seccmd -m 640 $WEB_DIR/config.json.new $WEB_DIR/config.json; rm -f $WEB_DIR/config.json.new
@@ -141,7 +143,8 @@ done
 ok "page $VERSION is up"
 for p in "$HERE"/web/static/*; do
   f="$(basename "$p")"
-  c="$(gx "curl -s -o /dev/null -w '%{http_code}' http://$WEB_IP:$WEB_PORT/static/$f" 30 || true)"
+  u="/static/$f"; [[ "$f" == sw.js || "$f" == manifest.webmanifest ]] && u="/$f"      # served from the root (service-worker scope)
+  c="$(gx "curl -s -o /dev/null -w '%{http_code}' http://$WEB_IP:$WEB_PORT$u" 30 || true)"
   [[ "$f" == wall.html || "$f" == index.html || "$c" == 200 ]] || { warn "page file $f answers ${c:-nothing}"; false; }
 done
 ok "all $(ls "$HERE/web/static" | wc -l) page files served"
@@ -153,6 +156,33 @@ install -m 644 -o root -g root "$HERE/systemd/strawhats-runner.service" /etc/sys
 install -d -m 700 /etc/strawhats-runner/baseline-files
 if [[ -n "$EXPORTER" ]]; then install -m 755 -o root -g root "$HERE/runner/strawhats-security-export.sh" "$EXPORTER"; bash -n "$EXPORTER"; ok "security exporter updated ($EXPORTER)"
 else say "  security exporter not found in /usr/local/{bin,sbin}: left as it is"; fi
+# 13.0.1: restarts become a cold power cycle through the BMC (this board can freeze in POST after a warm restart)
+install -d -m 755 /usr/lib/systemd/system-shutdown          # systemd runs hooks from here at the very end of a shutdown; Debian does not ship the folder
+install -m 755 -o root -g root "$HERE/runner/strawhats-cold-restart" /usr/lib/systemd/system-shutdown/strawhats-cold-restart
+if [[ ! -e /etc/strawhats-runner/cold-restart-asked ]]; then touch /etc/strawhats-runner/cold-restart /etc/strawhats-runner/cold-restart-asked; fi
+[[ -e /etc/strawhats-runner/cold-restart ]] && ok "restarts are cold power cycles through the BMC (rm /etc/strawhats-runner/cold-restart to turn off)"
+# 13.0.1: vfio_virqfd is part of vfio in current kernels; the old line only adds a boot error
+if grep -qx 'vfio_virqfd' /etc/modules 2>/dev/null; then
+  cp -a /etc/modules "$BK/modules" && sed -i '/^vfio_virqfd$/d' /etc/modules && ok "removed the obsolete vfio_virqfd line from /etc/modules (copy in the backup)"
+fi
+# 13.0.1: the IPMI exporter can lose a BMC request to the runner's fan work; let it simply try again
+if systemctl cat strawhats-ipmi-export.service >/dev/null 2>&1; then
+  install -d -m 755 /etc/systemd/system/strawhats-ipmi-export.service.d
+  printf '[Service]\nRestart=on-failure\nRestartSec=20\n' > /etc/systemd/system/strawhats-ipmi-export.service.d/10-retry.conf
+  ok "IPMI exporter retries after a busy BMC"
+fi
+# 13.0.1: tell change detection which of its own files this install changed, so they are approved automatically
+python3 -I - "$RUNNER" "$HERE/web/sec_server.py" "$WEB_VMID" "$WEB_DIR" "${EXPORTER:-}" <<'PY'
+import hashlib, json, os, sys
+runner, page, vmid, webdir, exporter = sys.argv[1:6]
+h = lambda f: hashlib.sha256(open(f, "rb").read()).hexdigest()
+exp = {"host:" + runner: h(runner), "host:/usr/local/sbin/strawhats-sc": h(os.path.join(os.path.dirname(page), "..", "strawhats-sc")),
+       f"{vmid}:{webdir}/sec_server.py": h(page)}
+if exporter and os.path.exists(exporter): exp["host:" + exporter] = h(exporter)
+p = "/etc/strawhats-runner/expected-changes.json"
+with open(p + ".tmp", "w") as f: json.dump(exp, f)
+os.chmod(p + ".tmp", 0o600); os.replace(p + ".tmp", p)
+PY
 systemctl daemon-reload
 systemctl restart strawhats-runner
 sleep 8

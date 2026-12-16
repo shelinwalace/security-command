@@ -10,7 +10,8 @@
     "103": "wikijs",
     "104": "docs-automation",
     "105": "pbs",
-    "106": "edge"
+    "106": "edge",
+    "107": "ai"
   },
   "titles": {
     "100": "VM 100 monitor",
@@ -18,7 +19,8 @@
     "105": "VM 105 PBS",
     "103": "LXC 103 Wiki.js",
     "104": "LXC 104 docs",
-    "106": "LXC 106 edge"
+    "106": "LXC 106 edge",
+    "107": "VM 107 AI"
   },
   "subtitles": {
     "100": "Prometheus \u00b7 Loki \u00b7 Grafana",
@@ -26,7 +28,8 @@
     "105": "backups \u00b7 encrypted",
     "103": "docs",
     "104": "wiki-push",
-    "106": "Traefik + Authelia 2FA"
+    "106": "Traefik + Authelia 2FA",
+    "107": "Ollama \u00b7 Open WebUI"
   },
   "expected_ports": {
     "host": [
@@ -73,6 +76,10 @@
       80,
       443,
       8082
+    ],
+    "107": [
+      22,
+      8080
     ]
   },
   "host_dynamic_ports_from": 32768,
@@ -101,7 +108,8 @@
     "103": "192.168.1.103",
     "104": "192.168.1.104",
     "105": "192.168.1.105",
-    "106": "192.168.1.106"
+    "106": "192.168.1.106",
+    "107": "192.168.1.107"
   },
   "runner_token_file": "/etc/security-command/runner.token",
   "runner_ip": "192.168.1.100",
@@ -136,7 +144,8 @@
     "grafana": "https://grafana.lab.example.com",
     "cloudflare": "https://dash.cloudflare.com",
     "tailscale": "https://login.tailscale.com/admin/machines",
-    "wiki": "https://wiki.lab.example.com"
+    "wiki": "https://wiki.lab.example.com",
+    "ai": "https://ai.lab.example.com/"
   },
   "services": [
     "authelia",

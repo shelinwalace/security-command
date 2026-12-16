@@ -1,6 +1,6 @@
-# Security Command 12.0.2: install and set-up guide
+# Security Command 13.0: install and set-up guide
 
-Every block starts with the machine it runs on. Do the parts in order. Parts 1–3 are needed; parts 4–9 switch on optional features one at a time, whenever you like.
+Every block says the machine it runs on. Part 1 is the update itself. Parts 2–6 switch on the new things one at a time, whenever you like. Nothing new is "live" on the host power side until you choose it (Part 3).
 
 ---
 
@@ -8,33 +8,175 @@ Every block starts with the machine it runs on. Do the parts in order. Parts 1�
 
 **Mac (Terminal, in the folder where you downloaded the two files):**
 ```bash
-scp security-command-12.0.2.tar.gz security-command-12.0.2.tar.gz.sha256 root@192.168.1.100:/root/
+scp security-command-13.0.2.tar.gz security-command-13.0.2.tar.gz.sha256 root@192.168.1.100:/root/
 ```
 
 **Proxmox host (SSH as root):**
 ```bash
-cd /root && strawhats-sc update security-command-12.0.2.tar.gz
+cd /root && strawhats-sc update security-command-13.0.2.tar.gz
 ```
-It checks the checksum, backs up 11.0.1, installs the page on VM 100 and the runner on the host, and checks both come up as 12.0.2. If any step fails it puts 11.0.1 back by itself.
+It checks the checksum, backs up 12.0.2, installs the page on VM 100 and the runner on the host, and checks both come up as 13.0.2. If a step fails it puts 12.0.2 back by itself.
 
 Expected at the end:
 ```
-✓ page 12.0.2 is up
-✓ all 9 page files served
-✓ runner 12.0.2 active (your modes unchanged; playbooks start in Ask first)
-✓ strawhats-sc installed (status · rollback · update · logs · decoy)
-Security Command 12.0.2 is installed.
+✓ page 13.0.2 is up
+✓ all 16 page files served
+✓ runner 13.0.2 active (your modes unchanged; playbooks start in Ask first)
+Security Command 13.0.2 is installed.
 ```
 
 **Proxmox host: check (separate paste):**
 ```bash
 strawhats-sc status
 ```
-Expected: `installed : 12.0.2`, `runner : active · 12.0.2`, `page : {"ok":true,"version":"12.0.2"}`.
+Expected: `installed : 13.0.2`, `runner : active · 13.0.2`, `page : {"ok":true,"version":"13.0.2"}`.
 
-**If anything looks wrong (Proxmox host):** `strawhats-sc rollback` puts 11.0.1 back (history is kept).
+If anything looks wrong: `strawhats-sc rollback` puts 12.0.2 back (history is kept).
 
-**Mac browser:** open security.lab and press **Cmd+Shift+R**. You'll see the new lock screen: everything blurred, nothing loaded. Click **Unlock → Enter code** and type your code from "STRAWHATS control". That unlocks for 60 minutes as before.
+**Mac browser:** open security.lab, press **Cmd+Shift+R**, unlock as usual. The sidebar now has 12 sections; sections with several pages have tabs at the top. **Ctrl K** still finds every page.
+
+---
+
+## Part 2: Hardware tab and fans (works straight away)
+
+**Proxmox host: check the board answers (separate paste):**
+```bash
+ipmitool raw 0x30 0x45 0x00
+```
+Expected: ` 04` (Heavy IO). If you get an error instead, the Hardware tab still shows sensors but the fan buttons hide themselves.
+
+Open **Hardware**. Fan modes change at once. **Custom speed** runs for 1, 4 or 8 hours, never below 35 %, and the watchdog puts the fans back to Heavy IO by itself if the NVMe reaches 60 °C, the CPU 75 °C, the sensors stop answering, or the time runs out. You get a push when it does.
+
+The BMC clock is wrong (new events dated March). Fix it once on the BMC page via the EdgeRouter: **Configuration → Date and Time → NTP** (pool.ntp.org, time zone London). The Hardware tab warns while it is more than 10 minutes out.
+
+---
+
+## Part 3: Host restart and shut down (off until you switch it on)
+
+The `host` module ships in **dry run**: the button shows what it would do and does nothing. To make it real:
+
+**Proxmox host:**
+```bash
+python3 -I - <<'PY'
+import json; p = "/etc/strawhats-runner/config.json"; c = json.load(open(p))
+c.setdefault("modes", {})["host"] = "live"; json.dump(c, open(p, "w"), indent=2); print("host:", c["modes"]["host"])
+PY
+systemctl restart strawhats-runner
+```
+Expected: `host: live`.
+
+How it behaves: type `strawhats`, then a fresh Face ID / code; it happens 60 seconds later and you can **Cancel** from the banner on Overview. It refuses while a backup, update or catch-up is running. Power-on afterwards is only from the BMC page.
+
+---
+
+## Part 4: Outside watchdog (healthchecks.io) for Welcome back / Going away
+
+The app can pause and resume the STRAWHATS check for you. It needs the check's UUID and an API key.
+
+1. healthchecks.io → your project → **Settings → API Access → Create API key** (the normal key, not read-only: pause needs write). Keep the tab open.
+2. healthchecks.io → open the STRAWHATS check → copy the UUID from the address bar (the part after `/checks/`).
+
+**Proxmox host: the key, typed, never shown (paste alone, then paste the key and press Enter):**
+```bash
+read -rsp "healthchecks API key: " K; echo; umask 077; printf '%s' "$K" > /etc/strawhats-runner/healthchecks.key; unset K; chmod 600 /etc/strawhats-runner/healthchecks.key; wc -c < /etc/strawhats-runner/healthchecks.key
+```
+Expected: a number around 32 (the length, not the key).
+
+**Proxmox host: the UUID (put yours in place of the X's):**
+```bash
+python3 -I - XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX <<'PY'
+import json, sys; p = "/etc/strawhats-runner/config.json"; c = json.load(open(p))
+c["healthchecks_check"] = sys.argv[1]; json.dump(c, open(p, "w"), indent=2); print("saved")
+PY
+systemctl restart strawhats-runner
+```
+Within 5 minutes **Backups → Welcome back** shows "Outside watchdog · status: up". The key never leaves the host.
+
+---
+
+## Part 5: The phone app and push notifications
+
+**iPhone:**
+1. Safari → security.lab → **Share → Add to Home Screen** → Add. Open it from the new icon (Apple only allows notifications for Home Screen apps).
+2. Unlock with Face ID → **More → Settings → Phones and devices → Turn on** → Allow.
+3. Press **Send a test**. A notification arrives within a few seconds saying only what kind of thing happened; tap it to open the right page.
+
+Do the same on the MacBook (Safari or Chrome) and your PC if you want them there too.
+
+Keep ntfy running for 2–3 weeks alongside. When you have trusted push for that long, we switch ntfy off in a later update.
+
+---
+
+## Part 6: Widget, Siri and the Watch (optional)
+
+These can't use Face ID inside the app, so they use a **token** that can only do what you tick: read the status, start the AI VM, or switch maintenance mode. They work at home or with Tailscale on, never from the internet.
+
+### 6a. Let `/ext/` through the edge without the Authelia login (LXC 106)
+
+**LXC 106 edge: find the file that has the Security Command router:**
+```bash
+grep -rln "security.lab" /etc/traefik/
+```
+Open that file and find the existing router for `security.lab`. Add a **second** router next to it, copying its `entryPoints`, `service` and `tls` lines **exactly**, but **without** the authelia middleware, plus a home-only allow-list:
+```yaml
+    security-ext:
+      rule: "Host(`security.lab.example.com`) && PathPrefix(`/ext/`)"
+      priority: 200
+      entryPoints: [websecure]        # same as the existing security router
+      service: security-command       # same as the existing security router
+      middlewares: [home-only]
+      tls: {}                         # same as the existing security router
+```
+and under `middlewares:` in the same file:
+```yaml
+    home-only:
+      ipAllowList:
+        sourceRange: ["192.168.1.0/24", "100.64.0.0/10"]
+```
+(`ipAllowList` is Traefik 3. If `traefik version` says 2.x, the word is `ipWhiteList`.)
+
+**LXC 106 edge: check (separate paste):**
+```bash
+journalctl -u traefik --since "-2min" --no-pager | grep -i error | tail -5; curl -s -o /dev/null -w '%{http_code}\n' https://security.lab.example.com/ext/v1/status
+```
+Expected: no errors, and `401` (no token: refused, which is right). Everything else on security.lab still goes through Authelia.
+
+### 6b. Make a token
+
+**More → Settings → Phones and devices → New token…** Name it ("iPhone widget"). Answer **Cancel** to the question for a status-only token (best for the widget), or **OK** for one that can also start the AI VM and switch maintenance (for Siri). Confirm with Face ID. The token is shown **once**: copy it straight into the next step. Never paste it into chats, the wiki or GitHub.
+
+### 6c. Scriptable widget (Home, Lock Screen, StandBy)
+
+1. App Store → **Scriptable** (free).
+2. In Phones and devices tap **Widget script** → Share → Save to Files. In Scriptable, **+** → paste the script → name it *STRAWHATS*.
+3. Run it once: it asks for the token and stores it in the iPhone Keychain.
+4. Long-press the Home Screen → **+** → Scriptable → pick a size → Edit widget → Script: *STRAWHATS*. Same for the Lock Screen and StandBy.
+
+### 6d. Siri and the Watch (Shortcuts)
+
+Shortcuts app → **+** → "Get contents of URL":
+- **"Lab status"**: URL `https://security.lab.example.com/ext/v1/status`, Method GET, Header `Authorization` = `Bearer ` + your token → then "Speak text" with *state*. Name it **Lab status**.
+- **"Start the AI"**: same URL ending `/ext/v1/ai`, Method POST, same header (token with the AI permission).
+- **"STRAWHATS lockdown"**: just "Open URL" `https://security.lab.example.com/#lockdown`. It opens the lockdown sheet; locking down still needs Face ID and a tap, so it can't fire by accident.
+
+Shortcuts sync to the Watch: add **Lab status** as a complication in the Watch face's Shortcuts slot.
+
+To stop a token: Phones and devices → **Revoke…**. It stops working within a minute.
+
+---
+
+## What's different day to day
+
+- **Welcome back** appears on Overview after the server starts: Services → Outside watchdog → Backup → Off-site copy → Maintenance off. Each step has its own button, or **Do all in order**. The off-site copy waits for the new backups to be verified first.
+- **Going away**: fresh backup, maintenance on (up to 7 days), pause the watchdog, then the shut-down sheet.
+- **AI VM 107**: Start / Open / Stop on Overview and on its machine page; switches itself off after 60 minutes unused (toggle on the machine page). Alerts have **Explain**, or **Start AI and explain** when it is off. Answers stay on VM 107.
+- Stopped machines no longer show as "gone" in change detection, and VMs with ufw count as firewalled.
+
+---
+
+# Reference: 12.x set-up (still valid)
+
+Already done on your server; kept here for a rebuild.
 
 ---
 

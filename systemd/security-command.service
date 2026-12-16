@@ -1,5 +1,5 @@
 [Unit]
-Description=STRAWHATS Security Command v11 (web app, no privileges)
+Description=STRAWHATS Security Command 13 (web app, no privileges)
 After=network-online.target docker.service
 Wants=network-online.target
 

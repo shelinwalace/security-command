@@ -1,5 +1,5 @@
 [Unit]
-Description=STRAWHATS runner v11 (the only part with power: allow-listed jobs, codes checked here)
+Description=STRAWHATS runner (Security Command 13) (the only part with power: allow-listed jobs, codes checked here)
 After=network-online.target pve-cluster.service
 Wants=network-online.target
 

@@ -1,9 +1,10 @@
 #!/bin/bash
-# STRAWHATS security exporter v3 (12.0.1: a Proxmox-level guest firewall counts as protection) -> node_exporter textfile collector (read-only checks)
+# STRAWHATS security exporter v4 (13.0: an active ufw counts too; 12.0.1: a Proxmox-level guest firewall counts as protection) -> node_exporter textfile collector (read-only checks)
 # Discovers every VM and LXC on the host by itself (qm list / pct list).
 OUT=/var/lib/node_exporter/textfile_collector/strawhats_security.prom
 TMP=$(mktemp)
 SN='fw=$(systemctl is-active guest-firewall vm100-firewall 2>/dev/null | grep -c "^active")
+for u in /usr/sbin/ufw /sbin/ufw; do [ -x "$u" ] && "$u" status 2>/dev/null | grep -q "^Status: active" && fw=$((fw+1)) && break; done
 s=$(apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null | grep "^Inst")
 echo "fw $fw"; echo "upd $(printf "%s" "$s" | grep -c .)"; echo "sec $(printf "%s" "$s" | grep -ci security)"
 ss -Htln | awk "{print \$4}" | grep -v -e "^127\." -e "^\[::1\]" | sed "s/.*://" | sort -un | sed "s/^/port /"

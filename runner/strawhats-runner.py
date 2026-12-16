@@ -11,8 +11,8 @@ Modes per module live in /etc/strawhats-runner/config.json: off | dry | live.
 --setup  create the TOTP secret and the runner token (prints the secret ONCE)
 """
 import base64, hashlib, hmac, json, os, re, secrets, shutil, struct, subprocess, sys, threading, time
-import calendar, ipaddress, socket, ssl, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
-VERSION = "12.0.2"
+import calendar, glob, ipaddress, socket, ssl, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
+VERSION = "13.0.2"
 
 ETC = os.environ.get("RUNNER_ETC", "/etc/strawhats-runner")
 CONF_FILE = os.path.join(ETC, "config.json")
@@ -27,7 +27,8 @@ DEFAULT_CONF = {
               "drill": "dry", "network": "live", "scans": "live", "maintenance": "live",
               "autopatch": "dry", "tripwires": "live", "integrity": "live",
               "edge": "live", "fixes": "live", "access": "live",        # v11
-              "quarantine": "live", "harden": "live", "playbooks": "live"},  # v12
+              "quarantine": "live", "harden": "live", "playbooks": "live",   # v12
+              "hardware": "live", "host": "dry", "ai": "live", "catchup": "live", "watchdog": "live", "push": "live"},  # v13
     "unlock_minutes": 60,
     "webauthn_origin": "https://security.lab.example.com",   # v12 passkeys: must match the address in your browser
     "webauthn_rp_id": "security.lab.example.com",
@@ -85,6 +86,15 @@ DEFAULT_CONF = {
     "cloud_minutes": 10,
     # documented in the wiki (Start Here / Network). Trusted on first sight by IP, then pinned to that MAC:
     # if a documented IP later answers from a different MAC, it shows as UNKNOWN ("MAC changed").
+    # v13
+    "ai_vm": "107", "ai_idle_minutes": 60, "ai_model": "qwen2.5-coder:7b",
+    "fans": {"min_pct": 35, "nvme_max_c": 60, "cpu_max_c": 75, "safe_mode": "heavyio"},
+    "backup_job": "nightly-pbs", "pbs_vm": "105", "pbs_store": "ssd-store",
+    "healthchecks_check": "",           # the check's UUID at healthchecks.io; the API key goes in /etc/strawhats-runner/healthchecks.key
+    "monitoring_vm": "100", "monitoring_dir": "/opt/monitoring",
+    "monitoring_containers": ["prometheus", "grafana", "loki", "alertmanager", "alertmanager-ntfy", "ntfy", "pve-exporter"],
+    "host_backup_unit": "strawhats-host-backup.service",
+    "push_hosts": ["web.push.apple.com", "fcm.googleapis.com", "updates.push.services.mozilla.com"],
     "known_ips": {"192.168.1.1": "ISP router", "192.168.1.31": "Mac (Wi-Fi)", "192.168.1.38": "Desktop PC",
                   "192.168.1.60": "EdgeRouter X (WAN)", "192.168.1.77": "Apple TV",
                   "192.168.1.100": "Proxmox host", "192.168.1.101": "VM 100 monitoring", "192.168.1.102": "VM 102 Immich",
@@ -431,14 +441,25 @@ def collect_integrity(gs):
         for l in run(["sh", "-c", hash_script(CONF["integrity_host"])], check=False).splitlines():
             h, _, f = l.partition("  ")
             if f: cur["host:" + f] = h
+        unreached = []
         for gid, g in gs.items():
-            if not g["running"]: continue
+            if not g["running"]:
+                unreached.append(gid); continue
             try:
+                got = {}
                 for l in in_guest(gid, g["type"], hash_script(CONF["integrity_guest"]), timeout=60).splitlines():
                     h, _, f = l.partition("  ")
-                    if f: cur[f"{gid}:{f}"] = h
+                    if f: got[f"{gid}:{f}"] = h
+                if not got and g["type"] == "qemu": raise RuntimeError("guest agent gave no answer")
+                cur.update(got)
             except Exception:
-                pass
+                unreached.append(gid)
+        # 13.0: a guest that is stopped, still starting or not answering is "not checked", never "files gone".
+        # Its files keep their last known value (or the approved one), so nothing changes until it answers again.
+        prev = INTEG.get("files") or {}
+        for k_, h_ in list(prev.items()) + list((RSTATE.get("baseline") or {}).items()):
+            if k_.split(":", 1)[0] in unreached and k_ not in cur: cur[k_] = h_
+        INTEG["unreached"] = sorted(unreached)
     base = RSTATE.setdefault("baseline", {})
     if not base:
         RSTATE["baseline"] = dict(cur); save_rstate(); base = RSTATE["baseline"]
@@ -450,6 +471,26 @@ def collect_integrity(gs):
                 except Exception: pass
         RSTATE["copies_v11"] = time.time()
     seen = RSTATE.setdefault("change_seen", {})
+    # 13.0.1: files that a Security Command install itself just changed are approved automatically (hash must match exactly)
+    try:
+        with open(os.path.join(ETC, "expected-changes.json")) as f: expect = json.load(f)
+    except Exception: expect = {}
+    if expect:
+        left = {}
+        for k_, h_ in expect.items():
+            if cur.get(k_) == h_ and base.get(k_) != h_:
+                base[k_] = h_; seen.pop(k_, None)
+                try: keep_copy(k_, h_, file_text(k_))
+                except Exception: pass
+                print(f"integrity: {k_} approved automatically (changed by the Security Command install)", flush=True)
+            elif k_.split(":", 1)[0] in (INTEG.get("unreached") or []): left[k_] = h_   # guest still starting: try again next time
+            # anything else (not watched, or a different hash than the install wrote) is left for you to review
+        save_rstate()
+        try:
+            if left:
+                with open(os.path.join(ETC, "expected-changes.json"), "w") as f: json.dump(left, f)
+            else: os.remove(os.path.join(ETC, "expected-changes.json"))
+        except Exception: pass
     changes = []
     for k in sorted(set(cur) | set(base)):
         if cur.get(k) != base.get(k):
@@ -505,7 +546,9 @@ def read_copy(key, h):
 def make_diff(key, old_h, new_h):
     where, _, path = key.partition(":")
     if NO_DIFF.search(path): return {"hidden": "secret file: contents are never shown, compare it on the machine"}
-    new_t = file_text(key) if new_h else ""
+    if not new_h: return {"hidden": "the file is missing now: check on the machine whether it was deleted on purpose"}
+    if not old_h: return {"hidden": "a new watched file: there is no earlier copy to compare with"}
+    new_t = file_text(key)
     if new_t is None: return {"hidden": "binary, too large or unreadable"}
     old_t = read_copy(key, old_h)
     if old_t is None: return {"hidden": "no earlier copy yet (copies start with v11): this change can't be shown line by line"}
@@ -1439,7 +1482,22 @@ def parse_pve_fw(text):
     return rules, policy
 
 
-NFT_SCRIPT = "command -v nft >/dev/null && nft -j list ruleset 2>/dev/null || echo '{}'"
+# 13.0: full paths: inside a VM the guest agent's PATH has no /usr/sbin, so "command -v nft" failed and read as "no rules"
+NFT_SCRIPT = ("for u in /usr/sbin/ufw /sbin/ufw; do [ -x \"$u\" ] && \"$u\" status 2>/dev/null | grep -q '^Status: active' "
+              "&& { echo UFW; \"$u\" status 2>/dev/null; exit 0; }; done; "
+              "for n in /usr/sbin/nft /sbin/nft; do [ -x \"$n\" ] && { \"$n\" -j list ruleset 2>/dev/null; exit 0; }; done; echo NOFW")
+
+
+def parse_ufw(text):
+    """13.0: `ufw status` (active) -> the same shape as parse_nft. ufw's default for incoming is deny."""
+    rules = []
+    for l in text.splitlines():
+        m = re.match(r"^(\d+(?:,\d+)*|\d+:\d+)(?:/(tcp|udp))?\s+ALLOW(?: IN)?\s+(\S+)", l.strip())
+        if m and "(v6)" not in l:
+            ports = m.group(1).replace(":", "-").split(",")
+            src = m.group(3)
+            rules.append({"ports": ports, "proto": m.group(2) or "", "from": ["anyone"] if src.startswith("Anywhere") else [ip_label(src)]})
+    return rules, "drop"
 
 
 def collect_reach(gs):
@@ -1453,9 +1511,16 @@ def collect_reach(gs):
     for gid, g in gs.items():
         if not g["running"]: continue
         try:
-            raw = in_guest(gid, g["type"], NFT_SCRIPT, timeout=30) if not FAKE else json.dumps(FAKE_NFT.get(gid, {}))
-            r, pol = parse_nft(json.loads(raw or "{}"))
-            out[gid] = {"rules": r, "policy": pol} if r or pol != "accept" else {"error": "no nftables rules found"}
+            raw = (in_guest(gid, g["type"], NFT_SCRIPT, timeout=30) if not FAKE else
+                   ("UFW\nStatus: active\n\nTo  Action  From\n22/tcp  ALLOW IN  192.168.1.100\n8080/tcp  ALLOW IN  192.168.1.106\n" if gid == "107"
+                    else json.dumps(FAKE_NFT.get(gid, {})))).strip()
+            if raw.startswith("UFW"):
+                r, pol = parse_ufw(raw); kind = "ufw"
+            elif raw.startswith("NOFW") or not raw:
+                out[gid] = {"error": "no firewall found on this machine (neither nftables nor ufw)"}; continue
+            else:
+                r, pol = parse_nft(json.loads(raw)); kind = "nftables"
+            out[gid] = {"rules": r, "policy": pol, "kind": kind} if r or pol != "accept" else {"error": "firewall rules read, but nothing blocks by default"}
         except Exception as e:
             out[gid] = {"error": _clean_err(e)}
     V11["reach"] = {"time": time.time(), "machines": out}; V11T["reach"] = time.time()
@@ -1473,10 +1538,13 @@ FAKE_NFT = {
 
 def collect_power():
     try:
-        if FAKE: txt = "    Instantaneous power reading:                   142 Watts\n"
+        if FAKE: txt = "    Instantaneous power reading:                   0 Watts\n    Average power reading over sample period:    133 Watts\n"
         elif not shutil.which("ipmitool"): V11["power"] = {"time": time.time(), "error": "ipmitool not installed (apt install ipmitool)"}; V11T["power"] = time.time(); return
-        else: txt = run(["ipmitool", "dcmi", "power", "reading"], timeout=20, check=False)
+        else: txt = ipmi(["dcmi", "power", "reading"], 20)
         m = re.search(r"Instantaneous power reading:\s+(\d+)\s+Watts", txt)
+        if not m or m.group(1) == "0":       # some Supermicro BMCs give 0 for "instantaneous" but a real average
+            m = re.search(r"Average power reading over sample period:\s+(\d+)\s+Watts", txt) or m
+        if m and m.group(1) == "0": m = None
         hist = (V11["power"].get("hist") or [])[-288:] if isinstance(V11["power"], dict) else []
         if m: hist.append([time.time(), int(m.group(1))])
         watts = int(m.group(1)) if m else None
@@ -1715,6 +1783,8 @@ def collect_all(gs):
     except Exception as e: print("v11 collectors:", str(e)[:200], flush=True)
     try: collect_v12(gs)
     except Exception as e: print("v12 collectors:", str(e)[:200], flush=True)
+    try: collect_v13(gs)
+    except Exception as e: print("v13 collectors:", str(e)[:200], flush=True)
 
 
 def build_inventory(gs):
@@ -1744,10 +1814,673 @@ def build_inventory(gs):
         "host_packages": PKGS["data"].get("host"), "packages_time": PKGS["time"],
         "network": NET, "lynis": LYNIS, "trivy": TRIVY,
         "health": HEALTH, "integrity": {"changes": INTEG["changes"], "count": len(INTEG["files"]), "time": INTEG["time"],
+                                        "unreached": INTEG.get("unreached", []),
                                         "baseline": bool(RSTATE.get("baseline"))},
         "keys": KEYS, "secrets": SECRETS, "cloudflare": CLOUD["cf"], "ts_api": CLOUD["ts"], "tripwires": RSTATE.get("tripwires"), "honey_user": CONF["honey_user"],
         "autopatch": {"config": CONF["autopatch"], "last": RSTATE.get("autopatch_last")},
+        "v13": v13_inventory(),
     }
+
+
+# ------------------------------------------------------------------ v13: hardware, fans, host power, AI VM, catch-up, push
+# Everything here runs fixed commands. Values from the page are only ever a choice from a fixed list or a number that
+# is range-checked again here (the page checks too, but the host never trusts it).
+V13 = {"hw": {}, "pbs": {}, "hc": {}, "mon": {}, "catchup": {"state": "idle", "steps": []}, "ai": {}, "boot": {}}
+V13T = {"hw": 0, "sel": 0, "pbs": 0, "hc": 0, "mon": 0}
+FAN_MODES = {"standard": "0x00", "full": "0x01", "optimal": "0x02", "heavyio": "0x04"}
+FAN_NAMES = {0: "standard", 1: "full", 2: "optimal", 3: "pue", 4: "heavyio"}
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+HW_LOCK = threading.Lock()          # one ipmitool conversation at a time (jobs, sweep and fan watchdog)
+
+
+def ipmi(args, timeout=20):
+    if FAKE:
+        a = " ".join(args)
+        if args[:1] == ["sdr"]:
+            return ("CPU Temp         | 41 degrees C      | ok\nSystem Temp      | 30 degrees C      | ok\n"
+                    "AOCM2NVMe_Temp   | " + os.environ.get("SC_FAKE_NVME", "47") + " degrees C      | ok\nM2NVMeSSD Temp1  | no reading        | ns\n"
+                    "FAN1             | 800 RPM           | ok\nFAN2             | no reading        | ns\nFAN4             | 800 RPM           | ok\n"
+                    "12V              | 12.06 Volts       | ok\nPS1 Status       | 0x01              | ok\n")
+        if "0x30 0x45 0x00" in a: return " " + RSTATE.get("_fake_fan", "04") + "\n"
+        if "sel time get" in a: return time.strftime("%m/%d/%Y %H:%M:%S", time.gmtime(time.time() - 86400 * 264)) + "\n"
+        if "sel elist" in a:
+            return ("  1b | 03/27/2026 | 03:42:52 AM GMT | Temperature AOCM2NVMe_Temp | Upper Critical going high | Asserted | Reading 73 > Threshold 70 degrees C\n"
+                    "  1c | 03/27/2026 | 03:42:57 AM GMT | Fan FAN1 | Upper Critical going high | Asserted | Reading 2200 > Threshold 1900 RPM\n")
+        return ""
+    if not shutil.which("ipmitool"): raise RuntimeError("ipmitool is not installed on the host (apt install ipmitool)")
+    with HW_LOCK:      # one BMC request at a time from the runner; flock also queues us behind other tools that use the same lock
+        if shutil.which("flock"):
+            return run(["flock", "-w", str(timeout), IPMI_LOCK, "ipmitool"] + args, None, timeout + 5, check=False)
+        return run(["ipmitool"] + args, None, timeout, check=False)
+
+
+IPMI_LOCK = "/run/lock/strawhats-ipmi.lock"
+
+
+def host_nvme_c():
+    """NVMe temperatures straight from the drives (hwmon), so the reading does not depend on the BMC sensor."""
+    if FAKE: return float(os.environ.get("SC_FAKE_NVME_HOST", "44"))
+    vals = []
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            if open(os.path.join(d, "name")).read().strip() != "nvme": continue
+            vals.append(int(open(os.path.join(d, "temp1_input")).read().strip()) / 1000)
+        except Exception: continue
+    return round(max(vals)) if vals else None
+
+
+def parse_sdr(text):
+    temps, fans, other = [], [], []
+    for l in text.splitlines():
+        parts = [x.strip() for x in l.split("|")]
+        if len(parts) < 3 or not parts[0]: continue
+        name, val, st = parts[0][:40], parts[1], parts[2][:12]
+        m = re.match(r"^(-?\d+(?:\.\d+)?)\s+(degrees C|RPM|Volts|Watts)$", val)
+        if not m:
+            if st == "ns" or "no reading" in val: continue
+            other.append({"name": name, "value": val[:20], "status": st}); continue
+        num, unit = float(m.group(1)), m.group(2)
+        row = {"name": name, "value": num, "status": st}
+        (temps if unit == "degrees C" else fans if unit == "RPM" else other).append(row if unit in ("degrees C", "RPM") else dict(row, value=f"{num:g} {unit}"))
+    return temps, fans, other
+
+
+def nvme_cpu(temps):
+    nv = [t["value"] for t in temps if "nvme" in t["name"].lower()]
+    cpu = [t["value"] for t in temps if t["name"].lower().startswith("cpu")]
+    return (max(nv) if nv else None), (max(cpu) if cpu else None)
+
+
+def fan_mode_now():
+    out = ipmi(["raw", "0x30", "0x45", "0x00"]).strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{2}", out): return None
+    return FAN_NAMES.get(int(out, 16), "unknown")
+
+
+def collect_hw(force=False):
+    if not force and time.time() - V13T["hw"] < 55: return
+    hw = dict(V13["hw"])
+    try:
+        temps, fans, other = parse_sdr(ipmi(["sdr"], 30))
+        temps = [t for t in temps if t["value"] > 0]          # a sensor that reads 0 °C has no real reading (e.g. AOC_NIC)
+        nv, cpu = nvme_cpu(temps)
+        try: hn = host_nvme_c()
+        except Exception: hn = None
+        hw["nvme_host_c"] = hn
+        if hn is not None: nv = max(nv, hn) if nv is not None else hn
+        hw.update(temps=temps, fans=fans, other=other, nvme_c=nv, cpu_c=cpu, error=None)
+        hw["fan_mode"] = fan_mode_now()
+        hw["fan_mode_supported"] = hw["fan_mode"] is not None
+    except Exception as e:
+        hw["error"] = _clean_err(e)[:200]
+    if force or time.time() - V13T["sel"] > 600:
+        try:
+            rows = []
+            for l in ipmi(["sel", "elist"], 30).splitlines():
+                f = [x.strip() for x in l.split("|")]
+                if len(f) >= 5 and re.fullmatch(r"[0-9a-fA-F]{1,4}", f[0]):
+                    rows.append({"id": int(f[0], 16), "date": f[1][:12], "time": f[2][:16], "sensor": f[3][:50], "event": " · ".join(f[4:])[:160]})
+            hw["events"] = sorted(rows, key=lambda r: r["id"])[-15:]
+            bt = ipmi(["sel", "time", "get"]).strip()
+            bmc = calendar.timegm(time.strptime(bt, "%m/%d/%Y %H:%M:%S")) if re.fullmatch(r"\d\d/\d\d/\d{4} \d\d:\d\d:\d\d", bt) else None
+            hw["bmc_clock_off_s"] = int(bmc - time.time()) if bmc else None
+        except Exception as e:
+            hw["events_error"] = _clean_err(e)[:200]
+        V13T["sel"] = time.time()
+    fc = RSTATE.get("fan_custom")
+    hw["custom"] = {"pct": fc["pct"], "until": fc["until"]} if fc else None
+    hw["limits"] = CONF["fans"]
+    hw["time"] = time.time()
+    V13["hw"] = hw; V13T["hw"] = time.time()
+
+
+def set_fan_mode(mode, log=None):
+    if mode not in FAN_MODES: raise RuntimeError("unknown fan mode")
+    if log: log(f"fan mode -> {mode}")
+    if FAKE: RSTATE["_fake_fan"] = FAN_MODES[mode][2:]; return mode
+    ipmi(["raw", "0x30", "0x45", "0x01", FAN_MODES[mode]])
+    time.sleep(2)
+    got = fan_mode_now()
+    if got != mode: raise RuntimeError(f"the board did not accept fan mode {mode} (it reports {got})")
+    return got
+
+
+def job_fan_mode(p, log, live):
+    mode = p.get("mode")
+    if mode not in FAN_MODES: raise RuntimeError("unknown fan mode")
+    log(f"set fan mode {mode}" + ("" if live else " (DRY RUN)"))
+    if live:
+        RSTATE.pop("fan_custom", None); save_rstate()
+        set_fan_mode(mode, log); collect_hw(True); reread_fans_later()
+    return {"mode": mode}
+
+
+def reread_fans_later():
+    """Fans take several seconds to reach a new speed: read them again shortly after a change."""
+    def go():
+        try: collect_hw(True); quick_push()
+        except Exception: pass
+    t = threading.Timer(15, go); t.daemon = True; t.start()
+
+
+def job_fan_custom(p, log, live):
+    pct = int(p.get("pct", 0))
+    minutes = int(p["minutes"]) if "minutes" in p else int(p.get("hours", 0)) * 60
+    lim = CONF["fans"]
+    if not (int(lim["min_pct"]) <= pct <= 100) or not (5 <= minutes <= 1440): raise RuntimeError("speed or duration out of range")
+    nv, cpu = (V13["hw"].get("nvme_c"), V13["hw"].get("cpu_c"))
+    if nv is not None and nv >= lim["nvme_max_c"] - 5: raise RuntimeError(f"the NVMe is already {nv:g} °C: custom speed refused")
+    prev = V13["hw"].get("fan_mode") or lim["safe_mode"]
+    if prev not in FAN_MODES: prev = lim["safe_mode"]
+    log(f"custom fan speed {pct}% for {minutes // 60} h {minutes % 60} min (watchdog: NVMe {lim['nvme_max_c']} °C / CPU {lim['cpu_max_c']} °C)" + ("" if live else " (DRY RUN)"))
+    if live:
+        set_fan_mode("full", log)                       # Supermicro: duty cycles only hold in Full mode
+        if not FAKE:
+            for zone in ("0x00", "0x01"):
+                ipmi(["raw", "0x30", "0x70", "0x66", "0x01", zone, f"0x{pct:02x}"])
+        RSTATE["fan_custom"] = {"pct": pct, "until": time.time() + minutes * 60, "prev": prev}
+        save_rstate(); collect_hw(True); reread_fans_later()
+    return {"pct": pct, "minutes": minutes}
+
+
+def fan_watchdog():
+    """Custom fan speeds switch off the board's own temperature control, so this watches instead:
+    too hot, or time up, or anything unreadable -> back to a safe board-controlled mode."""
+    while True:
+        time.sleep(15)
+        fc = RSTATE.get("fan_custom")
+        if not fc: continue
+        why = None
+        try:
+            temps, _, _ = parse_sdr(ipmi(["sdr"], 30))
+            nv, cpu = nvme_cpu([t for t in temps if t["value"] > 0])
+            try: hn = host_nvme_c()
+            except Exception: hn = None
+            if hn is not None: nv = max(nv, hn) if nv is not None else hn          # the hotter of the drive's own and the BMC's reading
+            lim = CONF["fans"]
+            if nv is None and cpu is None: why = "temperatures could not be read"
+            elif nv is not None and nv >= lim["nvme_max_c"]: why = f"NVMe reached {nv:g} °C"
+            elif cpu is not None and cpu >= lim["cpu_max_c"]: why = f"CPU reached {cpu:g} °C"
+            elif time.time() > fc["until"]: why = "time is up"
+        except Exception as e:
+            why = "sensor read failed: " + _clean_err(e)[:80]
+        if not why: continue
+        back = fc.get("prev") if why == "time is up" and fc.get("prev") in FAN_MODES else CONF["fans"]["safe_mode"]
+        try:
+            set_fan_mode(back)
+            RSTATE.pop("fan_custom", None); save_rstate()
+            V13.setdefault("notices", []).append({"t": time.time(), "level": "ok" if why == "time is up" else "bad",
+                                                   "msg": f"Custom fan speed ended ({why}): fans back on {back}"})
+            collect_hw(True)
+        except Exception as e:
+            print("fan watchdog:", _clean_err(e)[:200], flush=True)
+
+
+# ---- host power
+def busy_reason():
+    if backup_running(): return "a backup is running"
+    if V13["catchup"].get("state") == "running": return "a catch-up (backup or off-site copy) is running"
+    return None
+
+
+def job_host_power(p, log, live):
+    act = p.get("action")
+    if act not in ("shutdown", "reboot", "cancel"): raise RuntimeError("bad host power action")
+    if act == "cancel":
+        log("cancel the pending host " + str((RSTATE.get("host_pending") or {}).get("action", "power action")))
+        if live:
+            run(["systemctl", "stop", "sc-host-power.timer", "sc-host-power.service"], log, 30, check=False)
+            run(["shutdown", "-c"], log, 30, check=False)                         # an older-style pending shutdown, if any
+        RSTATE.pop("host_pending", None); save_rstate()
+        return {"cancelled": True}
+    if p.get("confirm") != "strawhats": raise RuntimeError("type strawhats to confirm")
+    why = busy_reason()
+    if why: raise RuntimeError(f"not now: {why}")
+    target = "poweroff" if act == "shutdown" else "reboot"
+    log(f"host {act} in exactly 60 seconds (guests stop first; cancel is possible until then)" + ("" if live else " (DRY RUN)"))
+    if act == "reboot" and os.path.exists(COLD_FLAG): log("restart will be a cold power cycle through the BMC after a clean shutdown")
+    at = time.time() + 60
+    if live:
+        run(["systemctl", "stop", "sc-host-power.timer"], log, 15, check=False)
+        run(["systemd-run", "--unit=sc-host-power", "--on-active=60", "--timer-property=AccuracySec=1s",
+             "/usr/bin/systemctl", target], log, 30)
+        RSTATE["host_pending"] = {"action": act, "at": at}; save_rstate()
+    return {"action": act, "at": at}
+
+
+COLD_FLAG = "/etc/strawhats-runner/cold-restart"
+
+
+def clear_stale_pending():
+    hp = RSTATE.get("host_pending")
+    if hp and hp.get("at", 0) < time.time() - 30:
+        RSTATE.pop("host_pending", None); save_rstate()
+
+
+# ---- AI VM
+def ai_running():
+    g = guests().get(str(CONF["ai_vm"]))
+    return bool(g and g["running"]), g
+
+
+def ollama(path, payload=None, timeout=30):
+    """Call Ollama inside the AI VM through the guest agent (it only listens on 127.0.0.1 there)."""
+    gid = str(CONF["ai_vm"])
+    if not ID_RE.match(gid): raise RuntimeError("bad ai_vm in config")
+    if payload is None:
+        script = f"curl -s -m {int(timeout)} http://127.0.0.1:11434{path}"
+    else:
+        b = base64.b64encode(json.dumps(payload).encode()).decode()          # base64 alphabet only: nothing for the shell to interpret
+        script = f"echo {b} | base64 -d | curl -s -m {int(timeout)} -X POST -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434{path}"
+    if FAKE: return {"models": []} if path == "/api/ps" else {"response": "This alert means the off-site copy is older than its limit. Run the B2 sync."}
+    out = in_guest(gid, "qemu", script, timeout=timeout + 15)
+    return json.loads(out or "{}")
+
+
+def collect_ai():
+    on, g = ai_running()
+    st = RSTATE.setdefault("ai", {"auto_stop": True})
+    info = {"vm": CONF["ai_vm"], "exists": bool(g), "running": on, "auto_stop": st.get("auto_stop", True),
+            "idle_minutes": CONF["ai_idle_minutes"], "model": CONF["ai_model"]}
+    if on:
+        st.setdefault("since", time.time())
+        try:
+            loaded = [m.get("name") for m in (ollama("/api/ps", timeout=8).get("models") or [])][:4]
+            info.update(ready=True, loaded=loaded)
+            if loaded: st["last_active"] = time.time()
+        except Exception:
+            info.update(ready=False)
+        last = max(st.get("last_active", 0), st.get("since", 0))
+        info["idle_for"] = int(time.time() - last); info["since"] = st.get("since")
+        if st.get("auto_stop", True) and info.get("ready") and time.time() - last > CONF["ai_idle_minutes"] * 60:
+            run(["qm", "shutdown", str(CONF["ai_vm"]), "--timeout", "180"], None, 240, check=False)
+            V13.setdefault("notices", []).append({"t": time.time(), "level": "info", "msg": f"AI VM stopped after {CONF['ai_idle_minutes']} min without use"})
+            st.pop("since", None); info["running"] = False
+    else:
+        st.pop("since", None)
+    save_rstate()
+    V13["ai"] = info
+
+
+def job_ai_power(p, log, live):
+    act = p.get("action")
+    if act not in ("start", "stop"): raise RuntimeError("bad action")
+    gid = str(CONF["ai_vm"])
+    if gid not in guests(): raise RuntimeError(f"VM {gid} does not exist")
+    log(f"AI VM {gid}: {act}" + ("" if live else " (DRY RUN)"))
+    if live:
+        run(["qm", "start" if act == "start" else "shutdown", gid] + (["--timeout", "180"] if act == "stop" else []), log, 300)
+        st = RSTATE.setdefault("ai", {"auto_stop": True})
+        if act == "start": st["since"] = time.time()
+        save_rstate()
+    return {"action": act}
+
+
+def job_ai_explain(p, log, live):
+    name = str(p.get("name", ""))
+    text = re.sub(r"[^A-Za-z0-9 .,:;%()/'_-]", " ", str(p.get("text", "")))[:400]
+    if not re.fullmatch(r"[A-Za-z0-9_ .:-]{1,80}", name): raise RuntimeError("bad alert name")
+    on, _ = ai_running()
+    if not on:
+        if not p.get("start"): raise RuntimeError("the AI VM is off")
+        if not live: raise RuntimeError("the AI VM is off (ai module is in DRY RUN, so it was not started)")
+        job_ai_power({"action": "start"}, log, True)
+    for i in range(40):                                  # first answer after a start: VM boot + model load
+        try:
+            ollama("/api/ps", timeout=8); break
+        except Exception:
+            if i == 0: log("waiting for the AI to be ready (about a minute after a start)")
+            time.sleep(5)
+    else:
+        raise RuntimeError("the AI did not become ready in time")
+    prompt = ("You explain monitoring alerts for a homelab owner. Be short and practical: what it means, whether it is urgent, "
+              "and the first thing to check. If you are not sure, say so. Do not invent commands.\n\n"
+              f"Alert: {name}\nDetails: {text}\n")
+    log(f"asking {CONF['ai_model']} about {name}")
+    r = ollama("/api/generate", {"model": CONF["ai_model"], "prompt": prompt, "stream": False,
+                                 "options": {"temperature": 0.2, "num_predict": 320}}, timeout=150)
+    ans = str(r.get("response", "")).strip()[:2500]
+    if not ans: raise RuntimeError("the AI gave no answer")
+    RSTATE.setdefault("ai", {})["last_active"] = time.time(); save_rstate()
+    return {"answer": ans, "model": CONF["ai_model"]}
+
+
+# ---- monitoring stack (Welcome back step 1)
+def collect_mon(force=False):
+    if not force and time.time() - V13T["mon"] < 120: return
+    gid = str(CONF["monitoring_vm"]); g = guests().get(gid)
+    out = {"time": time.time(), "expected": CONF["monitoring_containers"]}
+    if not g or not g["running"]:
+        out["error"] = f"VM {gid} is not running"
+    else:
+        try:
+            txt = in_guest(gid, g["type"], "docker ps -a --format '{{.Names}} {{.State}}'", timeout=30) if not FAKE else \
+                "prometheus " + os.environ.get("SC_FAKE_PROM", "running") + "\ngrafana running\nloki running\nalertmanager running\nalertmanager-ntfy running\nntfy running\npve-exporter running\n"
+            st = dict(l.split(None, 1) for l in txt.splitlines() if len(l.split(None, 1)) == 2)
+            out["containers"] = {c: st.get(c, "missing").strip()[:20] for c in CONF["monitoring_containers"]}
+        except Exception as e:
+            out["error"] = _clean_err(e)[:200]
+    V13["mon"] = out; V13T["mon"] = time.time()
+
+
+def job_mon_up(p, log, live):
+    gid = str(CONF["monitoring_vm"]); g = guests().get(gid)
+    d = CONF["monitoring_dir"]
+    if not g or not re.fullmatch(r"/[A-Za-z0-9/._-]{1,80}", d): raise RuntimeError("monitoring VM or folder not usable")
+    log("start any stopped monitoring containers (docker compose up -d)" + ("" if live else " (DRY RUN)"))
+    if live:
+        in_guest(gid, g["type"], f"cd '{d}' && docker compose up -d 2>&1 | tail -20", log, timeout=300)
+        collect_mon(True)
+    return {"containers": V13["mon"].get("containers")}
+
+
+# ---- healthchecks.io (the outside watchdog)
+def hc_api(method, suffix=""):
+    uuid, key = str(CONF.get("healthchecks_check") or ""), _secret("healthchecks.key")
+    if not UUID_RE.match(uuid) or not key: raise RuntimeError("healthchecks.io is not connected (check UUID in config + healthchecks.key)")
+    if FAKE: return {"status": RSTATE.get("_fake_hc", "up"), "last_ping": None}
+    return _http_json(f"https://healthchecks.io/api/v3/checks/{uuid}{suffix}", data={} if method == "POST" else None, headers={"X-Api-Key": key})
+
+
+def collect_hc(force=False):
+    if not force and time.time() - V13T["hc"] < 300: return
+    try:
+        d = hc_api("GET")
+        V13["hc"] = {"time": time.time(), "status": str(d.get("status", "?"))[:12], "last_ping": d.get("last_ping")}
+    except Exception as e:
+        V13["hc"] = {"time": time.time(), "error": _clean_err(e)[:160]}
+    V13T["hc"] = time.time()
+
+
+def job_hc(p, log, live):
+    act = p.get("action")
+    if act not in ("pause", "resume"): raise RuntimeError("bad action")
+    log(f"healthchecks.io: {act}" + ("" if live else " (DRY RUN)"))
+    if live:
+        if FAKE: RSTATE["_fake_hc"] = "paused" if act == "pause" else "up"
+        else: hc_api("POST", "/" + act)
+        collect_hc(True)
+    return {"status": V13["hc"].get("status")}
+
+
+# ---- PBS (backups health, off-site copy)
+def pbs(cmd, timeout=60):
+    gid = str(CONF["pbs_vm"]); g = guests().get(gid)
+    if not g or not g["running"]: raise RuntimeError(f"PBS (VM {gid}) is not running")
+    if FAKE:
+        if "datastore show" in cmd: return json.dumps({"name": "ssd-store", "verify-new": True})
+        if "verify-job list" in cmd: return json.dumps([{"id": "v-1", "store": "ssd-store", "ignore-verified": True, "schedule": "05:00"}])
+        if "sync-job list" in cmd: return json.dumps([{"id": "s-5ae8ed56-4f41", "store": "b2-offsite", "remote-store": "ssd-store", "verified-only": True, "schedule": "06:30",
+                                                       "last-run-endtime": RSTATE.get("_fake_sync", 1797400000), "last-run-state": "OK"}])
+        if "/snapshots" in cmd: return json.dumps([{"backup-type": "vm", "backup-id": "100", "backup-time": int(time.time()) - 600, "verification": {"state": "ok"}}])
+        if "/run" in cmd: RSTATE["_fake_sync"] = int(time.time()); return '"UPID:pbs:fake"'
+        return "[]"
+    return in_guest(gid, g["type"], cmd, timeout=timeout)
+
+
+def pbs_json(cmd, timeout=60):
+    return json.loads(pbs(cmd, timeout) or "null")
+
+
+def collect_pbs(force=False):
+    if not force and time.time() - V13T["pbs"] < 1800: return
+    store = CONF["pbs_store"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", store): return
+    out = {"time": time.time(), "store": store}
+    try:
+        ds = pbs_json(f"proxmox-backup-manager datastore show {store} --output-format json")
+        out["verify_new"] = bool(ds.get("verify-new"))
+        vj = [j for j in pbs_json("proxmox-backup-manager verify-job list --output-format json") or [] if j.get("store") == store]
+        out["verify_jobs"] = [{"id": str(j.get("id"))[:40], "ignore_verified": bool(j.get("ignore-verified")), "schedule": str(j.get("schedule", ""))[:20]} for j in vj]
+        sj = [j for j in pbs_json("proxmox-backup-manager sync-job list --output-format json") or [] if j.get("remote-store") == store]
+        out["sync_jobs"] = [{"id": str(j.get("id"))[:60], "target": str(j.get("store"))[:40], "verified_only": bool(j.get("verified-only")),
+                             "encrypted_only": bool(j.get("encrypted-only")), "schedule": str(j.get("schedule", ""))[:20]} for j in sj]
+        warn = []
+        if not out["verify_new"]: warn.append("new backups are not verified straight away (turn on Verify New Snapshots)")
+        if any(not j["ignore_verified"] for j in out["verify_jobs"]): warn.append("the verify job re-checks verified backups every night")
+        if not sj: warn.append("no sync job copies this store off-site")
+        out["warnings"] = warn
+    except Exception as e:
+        out["error"] = _clean_err(e)[:200]
+    V13["pbs"] = out; V13T["pbs"] = time.time()
+
+
+def vzdump_args():
+    """The nightly job's own settings from /etc/pve/jobs.cfg, so a catch-up backup matches it exactly."""
+    jid = str(CONF["backup_job"])
+    txt = open("/etc/pve/jobs.cfg").read() if not FAKE else "vzdump: nightly-pbs\n\tschedule 01:30\n\tall 1\n\texclude 105,120\n\tmode snapshot\n\tstorage pbs-ssd\n"
+    cur, cfg = None, {}
+    for l in txt.splitlines():
+        m = re.match(r"^vzdump:\s*(\S+)", l)
+        if m: cur = m.group(1); continue
+        if cur == jid and l[:1] in ("\t", " ") and l.strip():
+            k, _, v = l.strip().partition(" "); cfg[k] = v.strip()
+    if not cfg: raise RuntimeError(f"backup job '{jid}' not found in /etc/pve/jobs.cfg")
+    st, mode = cfg.get("storage", ""), cfg.get("mode", "snapshot")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", st) or mode not in ("snapshot", "suspend", "stop"): raise RuntimeError("unexpected backup job settings")
+    args = ["vzdump"]
+    if cfg.get("all") == "1":
+        args += ["--all", "1"]
+        if cfg.get("exclude"):
+            if not re.fullmatch(r"[0-9,]{1,200}", cfg["exclude"]): raise RuntimeError("unexpected exclude list")
+            args += ["--exclude", cfg["exclude"]]
+    else:
+        ids = cfg.get("vmid", "")
+        if not re.fullmatch(r"[0-9,]{1,200}", ids): raise RuntimeError("unexpected guest list")
+        args += ids.split(",")
+    return args + ["--storage", st, "--mode", mode, "--notes-template", "{{guestname}} (catch-up)"]
+
+
+def catchup_worker(what, log_lines):
+    c = V13["catchup"]
+    def say(msg):
+        log_lines.append(time.strftime("%H:%M:%S ") + msg); del log_lines[:-60]
+    try:
+        if what in ("backup", "both"):
+            c.update(step="backup", detail="backing up every guest the nightly job covers")
+            say("backup: " + " ".join(vzdump_args()))
+            if not FAKE: run(vzdump_args(), None, 4 * 3600)
+            unit = CONF.get("host_backup_unit") or ""
+            if re.fullmatch(r"[A-Za-z0-9@._-]{1,80}\.service", unit) and not FAKE and \
+                    run(["systemctl", "cat", unit], None, 20, check=False).strip():
+                say("host config backup: " + unit); run(["systemctl", "start", unit], None, 1800, check=False)
+            say("backup finished")
+        if what in ("sync", "both"):
+            c.update(step="verify", detail="waiting until the new backups are verified")
+            store = CONF["pbs_store"]
+            start = time.time()
+            for i in range(90):                               # up to 30 min (verify-new normally takes minutes)
+                snaps = pbs_json(f"proxmox-backup-debug api get /admin/datastore/{store}/snapshots --output-format json", 120) or []
+                newest = {}
+                for sn in snaps:
+                    k = (sn.get("backup-type"), sn.get("backup-id"))
+                    if k not in newest or sn.get("backup-time", 0) > newest[k].get("backup-time", 0): newest[k] = sn
+                pending = [f"{a}/{b}" for (a, b), sn in newest.items() if ((sn.get("verification") or {}).get("state")) != "ok"]
+                if not pending: break
+                if i == 0: say(f"waiting for verification of {len(pending)} backup(s)")
+                time.sleep(20)
+            else:
+                raise RuntimeError("backups were not verified within 30 minutes: is Verify New Snapshots on?")
+            jobs = pbs_json("proxmox-backup-manager sync-job list --output-format json") or []
+            jobs = [j for j in jobs if j.get("remote-store") == store and re.fullmatch(r"[A-Za-z0-9_-]{1,60}", str(j.get("id", "")))]
+            if not jobs: raise RuntimeError("no sync job copies this store off-site")
+            for j in jobs:
+                c.update(step="sync", detail=f"copying to {j.get('store')}")
+                before = j.get("last-run-endtime") or 0
+                say(f"off-site copy: run sync job {j['id']}")
+                pbs(f"proxmox-backup-debug api create /admin/sync/{j['id']}/run", 120)
+                for _ in range(360):                          # up to 2 h for a big first copy
+                    time.sleep(10 if not FAKE else 0)
+                    cur = next((x for x in pbs_json("proxmox-backup-manager sync-job list --output-format json") or [] if x.get("id") == j["id"]), {})
+                    if (cur.get("last-run-endtime") or 0) > before and cur.get("last-run-endtime", 0) >= start - 5:
+                        if str(cur.get("last-run-state", "")).upper() != "OK": raise RuntimeError(f"sync job {j['id']} ended: {str(cur.get('last-run-state'))[:120]}")
+                        break
+                else:
+                    raise RuntimeError("the off-site copy did not finish within 2 hours")
+                say(f"off-site copy {j['id']} finished OK")
+        c.update(state="done", step=None, detail="finished", ended=time.time())
+        V13.setdefault("notices", []).append({"t": time.time(), "level": "ok", "msg": "Catch-up finished: " + {"backup": "backup done", "sync": "off-site copy done", "both": "backup and off-site copy done"}[what]})
+    except Exception as e:
+        c.update(state="failed", detail=_clean_err(e)[:200], ended=time.time())
+        V13.setdefault("notices", []).append({"t": time.time(), "level": "bad", "msg": "Catch-up failed: " + _clean_err(e)[:160]})
+        say("FAILED: " + _clean_err(e)[:200])
+    finally:
+        INV_NOW.set()
+
+
+def job_catchup(p, log, live):
+    what = p.get("what")
+    if what not in ("backup", "sync", "both"): raise RuntimeError("bad catch-up step")
+    if V13["catchup"].get("state") == "running": raise RuntimeError("a catch-up is already running")
+    if what in ("backup", "both") and backup_running(): raise RuntimeError("a backup is already running")
+    log(f"catch-up: {what}" + ("" if live else " (DRY RUN)") + " · runs in the background, progress shows on the page")
+    if live:
+        lines = []
+        V13["catchup"] = {"state": "running", "what": what, "started": time.time(), "log": lines}
+        threading.Thread(target=catchup_worker, args=(what, lines), daemon=True).start()
+
+        def keep_page_posted():        # 13.0.1: show progress on the page within seconds, not at the next 5-minute sweep
+            while True:
+                time.sleep(20)
+                try: quick_push()
+                except Exception: pass
+                if V13["catchup"].get("state") != "running": break
+        threading.Thread(target=keep_page_posted, daemon=True).start()
+    return {"started": live, "what": what}
+
+
+# ---- boot report (Welcome back) and notices
+BOOT_T = None
+
+
+def boot_time():
+    global BOOT_T
+    if BOOT_T is None:
+        try: BOOT_T = time.time() - float(open("/proc/uptime").read().split()[0])
+        except Exception: BOOT_T = 0
+    return BOOT_T
+
+
+def collect_boot(gs):
+    b = V13["boot"]
+    b["booted"] = int(boot_time())
+    if b.get("final") or time.time() - b["booted"] > 6 * 3600: return
+    if time.time() - b["booted"] < 240: b["state"] = "starting"; return        # give the guests a few minutes
+    down = [f"{g['name']} ({gid})" for gid, g in gs.items() if not g["running"] and gid not in (str(CONF["ai_vm"]),) and gid != str(CONF.get("decoy_id"))]
+    apps = [c["name"] for c in HEALTH.get("checks", []) if not c.get("ok")]
+    cont = [k for k, v in (V13["mon"].get("containers") or {}).items() if v != "running"]
+    b.update(state="checked", down=down, apps_down=apps, containers_down=cont, checked=int(time.time()),
+             final=bool(not down and not apps and not cont) or time.time() - b["booted"] > 1800)
+
+
+def collect_v13(gs):
+    for fn in (clear_stale_pending, lambda: collect_hw(), collect_ai, lambda: collect_mon(), lambda: collect_hc(), lambda: collect_pbs(), lambda: collect_boot(gs)):
+        try: fn()
+        except Exception as e: print("v13 collector:", _clean_err(e)[:200], flush=True)
+
+
+def v13_inventory():
+    c = dict(V13["catchup"]); c["log"] = list(c.get("log") or [])[-20:]
+    notices = V13.pop("notices", []) if V13.get("notices") else []
+    return {"hw": V13["hw"], "pbs": V13["pbs"], "hc": V13["hc"], "mon": V13["mon"], "catchup": c, "ai": V13["ai"],
+            "boot": V13["boot"], "host_pending": RSTATE.get("host_pending"), "cold_restart": os.path.exists(COLD_FLAG), "notices": notices[-20:],
+            "push_key": push_public_key(), "ext_tokens": [{k: t[k] for k in ("id", "name", "hash", "scopes", "created")} for t in RSTATE.get("ext_tokens", [])],
+            "connections": {"healthchecks": bool(_secret("healthchecks.key") and UUID_RE.match(str(CONF.get("healthchecks_check") or ""))),
+                            "ipmi": bool(shutil.which("ipmitool")) or FAKE}}
+
+
+# ---- Web Push (payloadless; the service worker fetches a vague text). The private key never leaves the host.
+VAPID = os.path.join(ETC, "vapid.pem")
+PUSH_PUB = {"k": None}
+
+
+def push_public_key():
+    if PUSH_PUB["k"]: return PUSH_PUB["k"]
+    try:
+        if not os.path.exists(VAPID):
+            old = os.umask(0o077)
+            try: subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", VAPID], check=True, capture_output=True, timeout=20)
+            finally: os.umask(old)
+            os.chmod(VAPID, 0o600)
+        der = subprocess.run(["openssl", "ec", "-in", VAPID, "-pubout", "-outform", "DER"], check=True, capture_output=True, timeout=20).stdout
+        if len(der) < 65 or der[-65] != 4: raise RuntimeError("unexpected public key")
+        PUSH_PUB["k"] = b64u_enc(der[-65:])
+    except Exception as e:
+        print("push key:", _clean_err(e)[:160], flush=True)
+    return PUSH_PUB["k"]
+
+
+def es256(msg):
+    der = subprocess.run(["openssl", "dgst", "-sha256", "-sign", VAPID], input=msg, check=True, capture_output=True, timeout=20).stdout
+    # DER SEQUENCE { INTEGER r, INTEGER s } -> 64 raw bytes (JOSE)
+    if der[0] != 0x30: raise RuntimeError("bad signature")
+    i = 2 if der[1] < 0x80 else 2 + (der[1] & 0x7f)
+    out = b""
+    for _ in range(2):
+        if der[i] != 0x02: raise RuntimeError("bad signature")
+        n = der[i + 1]; v = der[i + 2:i + 2 + n]; i += 2 + n
+        out += v.lstrip(b"\x00").rjust(32, b"\x00")
+    return out
+
+
+def push_ok_endpoint(ep):
+    u = urllib.parse.urlparse(str(ep))
+    return u.scheme == "https" and u.port in (None, 443) and not u.username and \
+        any(u.hostname == h or (u.hostname or "").endswith("." + h) for h in CONF["push_hosts"]) and len(str(ep)) < 1200
+
+
+def send_push(subs, urgent):
+    """subs: [{"id", "endpoint"}] from the page. Returns ids the push service says are gone."""
+    if CONF["modes"].get("push", "live") == "off" or not push_public_key(): return []
+    gone, jwts = [], {}
+    for sb in subs[:20]:
+        ep = sb.get("endpoint")
+        if not push_ok_endpoint(ep): gone.append(sb.get("id")); continue
+        u = urllib.parse.urlparse(ep); aud = f"https://{u.hostname}"
+        if aud not in jwts:
+            h = b64u_enc(json.dumps({"typ": "JWT", "alg": "ES256"}).encode())
+            c = b64u_enc(json.dumps({"aud": aud, "exp": int(time.time()) + 6 * 3600, "sub": wa_origin()[0]}).encode())
+            jwts[aud] = f"{h}.{c}." + b64u_enc(es256(f"{h}.{c}".encode()))
+        if FAKE: continue
+        req = urllib.request.Request(ep, data=b"", method="POST", headers={
+            "TTL": "86400", "Urgency": "high" if urgent else "normal", "Content-Length": "0",
+            "Authorization": f"vapid t={jwts[aud]}, k={push_public_key()}"})
+        try:
+            urllib.request.urlopen(req, timeout=15)
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410): gone.append(sb.get("id"))
+            else: print("push:", e.code, flush=True)
+        except Exception as e:
+            print("push:", _clean_err(e)[:120], flush=True)
+    return [g for g in gone if g]
+
+
+# ---- tokens for the Home Screen widget and Siri shortcuts (host-side; the page only sees hashes)
+EXT_SCOPES = ("status", "ai", "maint")
+
+
+def job_ext_token(p, log, live):
+    act = p.get("action")
+    toks = RSTATE.setdefault("ext_tokens", [])
+    if act == "create":
+        scopes = [x for x in (p.get("scopes") or []) if x in EXT_SCOPES]
+        if not scopes or len(toks) >= 10: raise RuntimeError("pick at least one permission (at most 10 tokens)")
+        raw = "sct_" + secrets.token_urlsafe(32)
+        toks.append({"id": secrets.token_hex(4), "name": re.sub(r"[^A-Za-z0-9 ._'-]", "", str(p.get("name", "")))[:30] or "token",
+                     "hash": hashlib.sha256(raw.encode()).hexdigest(), "scopes": scopes, "created": int(time.time())})
+        save_rstate(); log(f"token '{toks[-1]['name']}' created with {', '.join(scopes)}")
+        return {"token": raw, "id": toks[-1]["id"]}                 # shown once on the page, never stored there
+    if act == "revoke":
+        tid = str(p.get("id", ""))
+        RSTATE["ext_tokens"] = [t for t in toks if t["id"] != tid]; save_rstate(); log(f"token {tid} revoked")
+        return {"revoked": tid}
+    raise RuntimeError("bad token action")
+
+
+def ext_token_ok(raw, scope):
+    if not isinstance(raw, str) or not re.fullmatch(r"sct_[A-Za-z0-9_-]{43}", raw): return False
+    h = hashlib.sha256(raw.encode()).hexdigest()
+    return any(hmac.compare_digest(t["hash"], h) and scope in t["scopes"] for t in RSTATE.get("ext_tokens", []))
 
 
 # ------------------------------------------------------------------ jobs
@@ -1761,15 +2494,23 @@ MODULE = {"tripwires": "tripwires", "accept_change": "integrity", "autopatch_now
           # v12
           "passkey_register": "session", "passkey_remove": "session", "lockdown": "session", "quarantine": "quarantine",
           "heal_set": "fixes", "baseline_ok": "scans", "harden": "harden", "ssh_keep": "harden", "redteam": "scans",
-          "compliance_now": "scans", "playbook_set": "playbooks", "playbook": "playbooks"}
+          "compliance_now": "scans", "playbook_set": "playbooks", "playbook": "playbooks",
+          # v13
+          "fan_mode": "hardware", "fan_custom": "hardware", "hw_refresh": "hardware", "host_power": "host",
+          "ai_power": "ai", "ai_auto": "ai", "ai_explain": "ai", "catchup": "catchup", "mon_up": "fixes",
+          "hc": "watchdog", "ext_token": "session"}
 NEEDS_CODE_EVEN_DRY = {"known_device", "silence", "maint", "key_known"}
-READ_ONLY = {"scan_network", "lynis", "health_now", "exposure", "ip_lookup", "lock", "redteam", "compliance_now"}   # only look, never change: no code needed
-DANGEROUS = {"power", "key_remove", "end_sessions", "quarantine", "passkey_register", "passkey_remove", "playbook_set"}          # always a fresh code, even inside an unlocked hour
+READ_ONLY = {"scan_network", "lynis", "health_now", "exposure", "ip_lookup", "lock", "redteam", "compliance_now", "hw_refresh"}   # only look, never change: no code needed
+DANGEROUS = {"power", "key_remove", "end_sessions", "quarantine", "passkey_register", "passkey_remove", "playbook_set", "ext_token"}          # always a fresh code, even inside an unlocked hour
 SID_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def dangerous(t, p):
-    return t in DANGEROUS or (t == "snapshot" and p.get("action") in ("rollback", "delete"))
+    return t in DANGEROUS or (t == "snapshot" and p.get("action") in ("rollback", "delete")) or \
+        (t == "host_power" and p.get("action") in ("shutdown", "reboot"))
+
+
+EXT_JOBS = {"ai_power": "ai", "maint": "maint"}        # the only jobs a widget/Siri token may start
 
 
 def approve(job, t, p, log):
@@ -1788,6 +2529,11 @@ def approve(job, t, p, log):
         return False, None, "LOCKDOWN is on: only turning it off is allowed (with a passkey or code)"
     if t == "lockdown" and p.get("on"):
         return True, "anyone (lockdown only makes things safer)", "ok"
+    if job.get("ext") is not None:
+        if t not in EXT_JOBS or (t == "ai_power" and p.get("action") != "start") or (t == "maint" and int(p.get("minutes", -1)) not in (0, 60)):
+            return False, None, "a widget/Siri token can't do that"
+        if ext_token_ok(job.get("ext"), EXT_JOBS[t]): return True, "widget/Siri token", "ok"
+        return False, None, "token not valid for this"
     if fresh: return fresh[1], fresh[0], fresh[2]
     if t == "lockdown": return False, None, "turning lockdown off needs a passkey or code"
     if t == "passkey_register": return False, None, "registering a passkey needs your code"
@@ -2079,7 +2825,7 @@ def execute(job):
             SESS.pop(str(job.get("session")), None); res = {"locked": True}
         elif t == "maint":
             mins = int(p.get("minutes", 0))
-            if mins not in (0, 30, 60, 120): raise RuntimeError("bad maintenance length")
+            if mins not in (0, 30, 60, 120, 10080): raise RuntimeError("bad maintenance length")
             log(f"maintenance mode {'on for ' + str(mins) + ' min' if mins else 'off'}" + ("" if live else " (DRY RUN)"))
             res = {"approved": live, "minutes": mins}
         elif t == "exposure":
@@ -2222,6 +2968,36 @@ def execute(job):
             res = job_update_many(p, log, live)
         elif t == "known_device":
             res = job_known(p, log, live)
+        elif t == "fan_mode":
+            res = job_fan_mode(p, log, live)
+        elif t == "fan_custom":
+            res = job_fan_custom(p, log, live)
+        elif t == "hw_refresh":
+            collect_hw(True); res = {"done": True}
+        elif t == "host_power":
+            res = job_host_power(p, log, live)
+        elif t == "ai_power":
+            res = job_ai_power(p, log, live)
+        elif t == "ai_auto":
+            if p.get("on") not in (True, False): raise RuntimeError("bad setting")
+            if live: RSTATE.setdefault("ai", {})["auto_stop"] = bool(p["on"]); save_rstate()
+            log(f"AI VM idle auto-stop {'on' if p['on'] else 'off'}"); res = {"auto_stop": p["on"]}
+        elif t == "ai_explain":                       # can take minutes (VM start + model load): don't block other jobs
+            def _bg():
+                try:
+                    r_ = job_ai_explain(p, log, live); log("finished"); log.flush("done", dict(r_, live=live, approval=how))
+                except Exception as e_:
+                    log(f"FAILED: {e_}"); log.flush("failed", {"error": _clean_err(e_)[:300], "live": live, "approval": how})
+            threading.Thread(target=_bg, daemon=True).start()
+            return
+        elif t == "catchup":
+            res = job_catchup(p, log, live)
+        elif t == "mon_up":
+            res = job_mon_up(p, log, live)
+        elif t == "hc":
+            res = job_hc(p, log, live)
+        elif t == "ext_token":
+            res = job_ext_token(p, log, live)
         elif t == "silence":
             g = str(p.get("guest", ""))
             mins = int(p.get("minutes", 0))
@@ -2246,14 +3022,18 @@ def execute(job):
 
 
 # ------------------------------------------------------------------ fake Proxmox for testing
+FAKE_AI = {"on": False}
+
+
 def fake(args):
     a = " ".join(args)
+    if args[:3] in (["qm", "start", "107"], ["qm", "shutdown", "107"]): FAKE_AI["on"] = args[1] == "start"; return ""
     if "90-strawhats.conf" in a and "SSHD-LISTENING" in a:
         return "SSHD-LISTENING\n"                      # fake guest: sshd -t passed and sshd is back on :22
     if args[:2] == ["pct", "list"]:
         return "VMID Status Lock Name\n103 running wikijs\n104 running docs-automation\n106 running edge\n"
     if args[:2] == ["qm", "list"]:
-        return " VMID NAME STATUS MEM(MB) BOOTDISK(GB) PID\n 100 Monitoring running 8192 32.00 1\n 102 immich running 8192 55.00 2\n 105 pbs running 4096 32.00 3\n"
+        return " VMID NAME STATUS MEM(MB) BOOTDISK(GB) PID\n 100 Monitoring running 8192 32.00 1\n 102 immich running 8192 55.00 2\n 105 pbs running 4096 32.00 3\n" + (" 107 ai %s 16384 64.00 4\n" % ("running" if FAKE_AI["on"] else "stopped"))
     if args[:2] == ["qm", "config"]:
         if args[2] == "105": return "scsi0: local-zfs:vm-105-disk-0,size=32G\nscsi1: /dev/disk/by-id/ata-X,backup=0\nscsi2: local-zfs:vm-105-disk-1,size=32G\n"
         return "scsi0: local-zfs:vm-%s-disk-0,size=32G\nnet0: virtio=BC:24:11:00:00:01,bridge=vmbr0\n" % args[2]
@@ -2351,6 +3131,8 @@ def main():
     print(f"STRAWHATS runner {VERSION} started · modes:", CONF["modes"], flush=True)
     threading.Thread(target=sweeper, daemon=True).start()
     threading.Thread(target=decoy_watch, daemon=True).start()
+    threading.Thread(target=fan_watchdog, daemon=True).start()
+    boot_time()
     while True:
         try:
             run_autopatch()
@@ -2360,6 +3142,10 @@ def main():
             pl = api("/api/runner/poll?ch=" + ",".join(new_challenges()))
             GEO_WANTED[:] = [x for x in (pl.get("geo") or []) if isinstance(x, str)][:25]
             if isinstance(pl.get("maint_until"), (int, float)): RSTATE["maint_until"] = pl["maint_until"]
+            ps = pl.get("push")
+            if isinstance(ps, dict) and isinstance(ps.get("subs"), list) and ps.get("send"):
+                gone = send_push([x for x in ps["subs"] if isinstance(x, dict)], bool(ps.get("urgent")))
+                if gone: api("/api/runner/push-gone", {"ids": gone[:20]}, timeout=20)
             ssh_watchdog()
             for job in pl.get("jobs", []):
                 execute(job)

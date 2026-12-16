@@ -1,78 +1,63 @@
-# Security Command
+# Security Command 13
 
-A self-hosted security console for a Proxmox homelab: one place to see the security state of every machine and **act on it safely**: patch, snapshot, block, quarantine, self-heal. It also sets traps (honeypots, canary tokens, a decoy server) and shows it all on a TV wall.
+A security console for the STRAWHATS homelab: one page per area (Overview, While you were asleep, Machines, Defence, Exposure, Network, Logins, SSH keys, Updates, Backups, Change detection, Tripwires, Guided fixes, Jobs, Audit log, Reports, Settings).
 
-Built for my homelab, [STRAWHATS](https://github.com/shelinwalace/strawhats-homelab) (Proxmox VE, 7 guests, Traefik + Authelia, Prometheus/Loki/Grafana, PBS with off-site B2).
+New in 12: passkey unlock (Face ID / Touch ID, verified on the host) with code and phone-approval fallbacks, nothing shown while locked, threat levels with lockdown, playbooks with undo, quarantine, self-healing, behaviour baselines, network flows, 3D lab map, attack replay, decoy machine, canary tokens, port-2222 tarpit, compliance with SSH auto-revert, attack simulation, and the TV wall (`/wall`, read-only, home network only). See GUIDE.md.
 
-![TV wall](docs/screenshots/wall.png)
+New in 13: 12 sections with tabs, an installable phone app (Home Screen, OLED black, bottom tab bar), payload-free Web Push, a Hardware tab with fan modes and a watchdog-guarded custom speed (in-band IPMI), host restart/shut down with typed confirm + fresh Face ID + 60 s cancel, Welcome back / Going away checklists (services, healthchecks.io pause/resume, backup → verify → off-site copy, maintenance), AI VM tile with idle auto-stop and "Explain this alert" on the local model, health score trend, per-machine active alerts in plain English, Scriptable widget + Siri/Watch shortcuts through scoped, home-only tokens.
 
-## Why it's built the way it is
+## Install (one command, on the Proxmox host)
 
-**The web page has no power.** It runs as an unprivileged user on a monitoring VM and can only *queue requests*. A separate runner on the Proxmox host **pulls** those requests, checks the passkey or one-time code itself, and runs only jobs from a fixed allow-list. A fully compromised web VM can't do anything without a valid passkey or code checked on the host.
+```bash
+# Proxmox host, as root, in the folder where you copied the release
+sha256sum -c security-command-13.0.2.tar.gz.sha256
+tar -xzf security-command-13.0.2.tar.gz && cd security-command-13.0.2
+./install.sh --check     # checks only, changes nothing
+./install.sh             # backs up, installs, health-checks, rolls itself back if the check fails
+```
+
+The installer upgrades an existing v11 or v12 install. It installs the runner on the host and pushes the web app into VM 100 through the QEMU guest agent, so you never log in to VM 100. Your config, code secret, tokens and history are kept.
+
+## Day to day
+
+| Command (Proxmox host) | Does |
+|---|---|
+| `strawhats-sc status` | versions, services, page health |
+| `strawhats-sc logs` | last lines of the runner and the page |
+| `strawhats-sc rollback` | puts back the version from before the last install |
+| `strawhats-sc update FILE.tar.gz` | installs a newer release (needs FILE.tar.gz.sha256 beside it) |
+
+## How it fits together
 
 ```text
-Browser ─► Traefik + Authelia (SSO, 2FA) ─► web VM :8090  sec_server.py   (unprivileged, SQLite, strict CSP)
-                                               ▲  shows data, queues requests
-                                               │  polled every few seconds (shared token + source-IP check)
-Proxmox host (root) ── strawhats-runner.py ────┘  verifies passkey / TOTP, runs one allow-listed job, reports back
+Browser ─► security.lab (Traefik + Authelia 2FA) ─► VM 100 :8090  sec_server.py  (user seccmd, sandboxed, no power)
+                                                     ▲  app + JSON API + SQLite history
+                                                     │  polls every few seconds (token + source IP)
+Proxmox host (root) ── strawhats-runner.py ─────────┘  checks codes and the 1-hour unlock, runs ONE allow-listed job
 ```
 
-## Features
+## Optional connections (all keys stay on the host in /etc/strawhats-runner, mode 600)
 
-| Area | What it does |
-|---|---|
-| **Unlock** | Passkeys (Face ID / Touch ID; WebAuthn verified on the host in pure Python: P-256 and RSA, one-use challenges, sign counter), one-time code fallback, approve-on-phone by QR. While locked the browser receives **no data** at all |
-| **Threat levels** | CALM → ELEVATED → HIGH → LOCKDOWN from attacks, failed sign-ins, tripwires and decoy touches. At HIGH every change needs a fresh passkey |
-| **Response** | Playbooks (snapshot → quarantine → block IP) with *Ask first* or automatic with a 60 s undo; quarantine through the Proxmox firewall; self-healing restarts with limits; one-click lockdown |
-| **Patching** | Pending security updates per guest, snapshot before every update, nightly auto-patch with health checks and automatic rollback |
-| **Deception** | Honeypot ports (SSH tarpit), tripwire file and account, canary tokens, and a decoy "old backup server" container with outbound traffic blocked |
-| **Visibility** | Attacks blocked at Cloudflare on a map, exposure from the internet's point of view, logins, LAN devices, SSH keys, network flows, behaviour baselines, file-change detection, 3D lab map, attack replay |
-| **Compliance** | Lynis on every machine, one-click fixes; SSH changes apply **with auto-revert** unless confirmed from a new session |
-| **Attack simulation** | Weekly safe self-scan: open ports, old TLS versions, directory listings (looks only, never logs in) |
-| **TV wall** | A read-only 4K dashboard with an animated arc reactor, opened by a revocable link that works from the home network only |
+| File | What it enables | How to get it |
+|---|---|---|
+| `abuseipdb.key` | abuse score in the IP lookup | free account at abuseipdb.com → API key |
+| `cf-block.token` | **Block forever** at Cloudflare | Cloudflare → API tokens → custom: Zone · Firewall Services · **Edit**, this zone only |
+| `hibp.key` + `hibp_emails` in config.json | breach check per email | paid Have I Been Pwned API key |
+| `apt install ipmitool` | power reading and cost | BMC must support DCMI power |
 
-| | |
-|---|---|
-| ![Locked](docs/screenshots/locked.png) | ![Passkey first](docs/screenshots/passkey.png) |
-| ![Overview](docs/screenshots/overview.png) | ![3D lab map](docs/screenshots/lab3d.png) |
-
-## Security practices in the code
-
-- **Server:** Python standard library only, no third-party packages. Every SQL query is parameterised.
-- **Browser:** strict Content Security Policy (no inline script or style), `HttpOnly` + `SameSite=Strict` cookie, CSRF token bound to the session, same-origin checks.
-- **Inputs:** validated against fixed rules (guest IDs, package names, IPs, snapshot names). Nothing from the browser ever reaches a shell.
-- **Limits:** rate limits on jobs and unlock attempts; 5 wrong codes lock the code route for 30 minutes.
-- **Audit:** an audit log of every request, refusal and result, plus push notifications for live actions.
-- **Services:** the web service runs sandboxed as an unprivileged user; the runner's unit is hardened as far as its jobs allow. The installer verifies checksums, backs up, health-checks and **rolls itself back** on failure.
-
-Details: [SECURITY.md](SECURITY.md).
-
-## Install
-
-On the Proxmox host, with the release and its `.sha256` copied over:
+Store each with `read -rsp` so the value never lands in the shell history:
 
 ```bash
-sha256sum -c security-command-X.Y.Z.tar.gz.sha256
-tar -xzf security-command-X.Y.Z.tar.gz && cd security-command-X.Y.Z
-./install.sh --check      # checks only
-./install.sh              # backs up, installs, health-checks, rolls back on failure
+read -rsp "key: " K && printf '%s' "$K" > /etc/strawhats-runner/abuseipdb.key && chmod 600 /etc/strawhats-runner/abuseipdb.key; unset K; echo
 ```
 
-Day to day: `strawhats-sc status | logs | update FILE | rollback | decoy create`. The full walkthrough (passkeys, packages, wall, canaries, decoy) is in [GUIDE.md](GUIDE.md).
+## Files
 
-## Try it without a lab
-
-```bash
-cd web && cp config.example.json config.json && python3 sec_server.py --demo     # sample data on http://127.0.0.1:8090
-```
-
-## Tests
-
-`tests/` has the checks run before every release:
-- **API and security** (`api_test.py`, `attack_test.py`): lock gating, CSRF, injection, spoofing, flooding, quarantine, lockdown, SSH auto-revert.
-- **XSS** (`xss_test.py`): hostile device names and URLs.
-- **Browser** (`ui_v12.py`, Playwright with Chrome's virtual authenticator): passkey registration and unlock, phone approval, every page, the wall at 4K.
-
-## Note
-
-Addresses, names and the domain in this repository are examples (`192.168.1.x`, `example.com`). Set your own in `config.json` on the web VM and in `/etc/strawhats-runner/config.json` on the host.
+| Path in the release | Goes to |
+|---|---|
+| `runner/strawhats-runner.py` | host `/usr/local/sbin/strawhats-runner.py` (700) |
+| `systemd/strawhats-runner.service` | host `/etc/systemd/system/` |
+| `web/sec_server.py`, `web/static/*` | VM 100 `/opt/security-command/` (root:seccmd, 640) |
+| `systemd/security-command.service` | VM 100 `/etc/systemd/system/` (sandboxed) |
+| `web/config.example.json` | new keys are merged into the existing VM 100 config, nothing is overwritten |
+| `tests/` | API, attack and browser tests (see SECURITY.md) |

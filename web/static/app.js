@@ -1,4 +1,4 @@
-/* Security Command v11 · one file, no libraries, no inline handlers (strict CSP).
+/* Security Command 13 · one file, no libraries, no inline handlers (strict CSP).
    Everything from the server is treated as text: E() escapes it before it joins any HTML. */
 'use strict';
 (() => {
@@ -18,7 +18,9 @@ let ME = {csrf: '', unlocked_until: 0, maint_until: 0, prefs: {}, links: {}};
 let M = null, INV = null, JOBS = [], VERIFY = [], STATE_AGE = null, ERR = null;
 const CACHE = {};
 async function get(p) {
-  const r = await fetch(p, {credentials: 'same-origin', cache: 'no-store'});
+  let r;
+  try { r = await fetch(p, {credentials: 'same-origin', cache: 'no-store', redirect: 'error'}); }
+  catch (e) { throw new Error('No answer: the sign-in (Authelia) may have expired or you are offline. Tap Try again, or close and reopen the app.'); }
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || ('HTTP ' + r.status));
   return r.json();
 }
@@ -37,6 +39,7 @@ async function loadState() {
 async function loadInv() {
   try { const s = await get('/api/inventory'); INV = s.inventory || {}; JOBS = s.jobs || []; INV._age = s.age; } catch (e) { INV = INV || {}; }
 }
+let LASTREF = 0;
 async function cached(key, path, maxAge = 20) {
   const c = CACHE[key];
   if (c && now() - c.t < maxAge) return c.v;
@@ -60,7 +63,9 @@ const pill = (t, c = '') => `<span class="pill ${c}">${E(t)}</span>`;
 const card = (title, body, link, go, extra = '') => `<section class="card"><div class="ch">${title}${extra}${link ? (go && go.startsWith('http') ? `<a class="x" href="${E(go)}" target="_blank" rel="noopener noreferrer">${E(link)} ↗</a>` : `<button class="x" data-go="${E(go)}">${E(link)} ›</button>`) : ''}</div>${body}</section>`;
 const ipb = ip => ip ? `<button class="ip" data-act="ip" data-ip="${E(ip)}">${E(ip)}</button>` : '—';
 const head = (t, s, btns = '') => `<div class="hd"><div><h1>${t}</h1><div class="sub" data-s="margin:0">${s}</div></div><div class="sp">${btns}</div></div>`;
-const jb = (label, type, params, cls = '', confirm = '') => `<button class="btn ${cls}" data-act="job" data-type="${E(type)}" data-params="${E(JSON.stringify(params || {}))}"${confirm ? ` data-confirm="${E(confirm)}"` : ''}>${label}</button>`;
+const JMOD = {update: 'updates', snapshot: 'snapshots', power: 'power', backup: 'backups', drill: 'drill', host_power: 'host', fan_mode: 'hardware', fan_custom: 'hardware', ai_power: 'ai', catchup: 'catchup'};
+const jb = (label, type, params, cls = '', confirm = '') => { const dry = JMOD[type] && INV && mode(JMOD[type]) === 'dry' && !(type === 'host_power' && (params || {}).action === 'cancel');
+  return `<button class="btn ${cls}${dry ? ' dry' : ''}" data-act="job" data-type="${E(type)}" data-params="${E(JSON.stringify(params || {}))}"${confirm ? ` data-confirm="${E(confirm)}"` : ''}${dry ? ` title="${E(JMOD[type])} module is in dry run: this only shows what would happen"` : ''}>${label}${dry ? ' <span class="drytag">dry run</span>' : ''}</button>`; };
 const empty = t => `<div class="empty">${E(t)}</div>`;
 const tog = (on, k) => `<button class="tog ${on ? 'on' : ''}" data-act="pref" data-k="${E(k)}" aria-pressed="${!!on}" aria-label="${E(k)}"></button>`;
 const stateOf = g => !g.up ? ['stopped', ''] : g.acked ? ['acknowledged', ''] : g.state === 'ok' ? ['healthy', 'g'] : g.state === 'warn' ? ['attention', 'a'] : ['alert', 'r'];
@@ -159,13 +164,13 @@ function machineRows() {
   const inv = INV.guests || {};
   const last = id => { const bk = (inv[id] || {}).backups || []; return bk.length ? ago(bk[bk.length - 1].time) : (id === 'host' ? 'rebuilt from docs' : '—'); };
   const h = M.host;
-  const rows = [{id: 'host', title: 'Proxmox host', sub: 'strawhats', st: h.fw ? (h.sec && !M.host_ack ? ['attention', 'a'] : ['healthy', 'g']) : ['firewall OFF', 'r'], sec: h.sec, bk: last('host'), ip: '', ports: ''}];
+  const rows = [{id: 'host', title: 'Proxmox host', sub: 'strawhats', st: h.fw ? (h.sec && !M.host_ack ? ['attention', 'a'] : ['healthy', 'g']) : ['firewall OFF', 'r'], sec: h.sec, bk: last('host'), ip: h.ip || '', ports: ''}];
   for (const g of M.guests) rows.push({id: g.id, title: g.title, sub: g.sub, st: stateOf(g), sec: g.up ? g.sec : 0, bk: last(g.id), ip: g.ip, ports: (g.ports || []).join(' '), reasons: g.reasons});
   return rows;
 }
 
 PG.machines = async () => head('Machines', `${M.guests.length + 1} machines · new VMs and containers appear here by themselves`) +
-  card('All machines', `<div class="tw"><table><tr><th>Name</th><th>Address</th><th>Status</th><th>Updates</th><th>Open ports</th><th>Last backup</th></tr>${machineRows().map(r => `<tr class="cl" data-go="machine-${E(r.id)}"><td><b>${E(r.title)}</b><div class="mut sm">${E(r.sub)}</div></td><td class="mono mut">${E(r.ip)}</td><td>${pill(...r.st)}${r.reasons && r.reasons.length && r.st[1] !== 'g' ? `<div class="mut sm">${E(r.reasons.join(' · '))}</div>` : ''}</td><td class="${r.sec ? 'am' : 'mut'}">${r.sec ? r.sec + ' security' : 'up to date'}</td><td class="mono mut">${E(r.ports)}</td><td class="mut">${E(r.bk)}</td></tr>`).join('')}</table></div>`);
+  card('All machines', `<div class="tw"><table class="mt"><tr><th>Name</th><th>Address</th><th>Status</th><th>Updates</th><th>Open ports</th><th>Last backup</th></tr>${machineRows().map(r => `<tr class="cl" data-go="machine-${E(r.id)}"><td><b>${E(r.title)}</b><div class="mut sm">${E(r.sub)}</div><div class="mut sm mono ph">${E(r.ip)}${r.sec ? ` · <span class="am">${E(r.sec)} security</span>` : ''}</div></td><td class="mono mut">${E(r.ip)}</td><td>${pill(...r.st)}${r.reasons && r.reasons.length && r.st[1] !== 'g' && r.reasons.join(' · ') !== r.st[0] ? `<div class="mut sm">${E(r.reasons.join(' · '))}</div>` : ''}</td><td class="${r.sec ? 'am' : 'mut'}">${r.sec ? r.sec + ' security' : 'up to date'}</td><td class="mono mut">${E(r.ports)}</td><td class="mut">${E(r.bk)}</td></tr>`).join('')}</table></div>`);
 
 PG.machine = async id => {
   const host = id === 'host', g = host ? null : M.guests.find(x => x.id === id);
@@ -288,7 +293,7 @@ PG.updates = async () => {
    ${card('Vulnerabilities in container images · Trivy', imgs.length ? `<div class="tw"><table><tr><th>Image</th><th>Machine</th><th>Critical</th><th>High</th><th>Fix ready</th></tr>${imgs.map(i => `<tr><td class="mono sm">${E(i.image)}</td><td class="mut">${E(i.guest)}</td><td class="${i.critical ? 'rd' : 'mut'}">${i.critical || 0}</td><td class="${i.high ? 'am' : 'mut'}">${i.high || 0}</td><td>${i.fixable ? `<span class="ok">✓ ${i.fixable}</span> <span class="mut sm">newer image fixes it</span>` : '<span class="mut">—</span>'}</td></tr>`).join('')}</table></div>` : empty((INV.trivy || {}).installed === false ? 'Trivy is not installed where the images run' : 'Scanned once a day'))}
   </div><div>
    ${card('Auto-patch · last 4 weeks' + modeNote('autopatch'), `<div class="cb"><div class="cal">${cal.map(([d, s, today]) => `<div data-s="background:${col[s]};color:${s ? '#0d1117' : '#7d8590'};${today ? 'outline:1px solid #f0f6fc' : ''}">${d}</div>`).join('')}</div><div class="mut sm" data-s="margin-top:10px">green = patched and healthy · amber = skipped · red = rolled back · grey = no run</div></div>`)}
-   ${card('Last run', last.time ? `<div class="row"><span class="t">${E(dt(last.time))}${last.live ? '' : ' · dry run'}</span></div>${last.skipped ? `<div class="row am">${E(last.skipped)}</div>` : Object.entries(last.guests || {}).map(([g, r]) => `<div class="row"><span class="t">${E(guestName(g))}<div class="d">${E(r.installed)} of ${E(r.requested)} installed · health ${E(r.health)}${r.reboot_required ? ' · reboot needed' : ''}</div></span>${r.rolled_back ? pill('rolled back', 'r') : pill('ok', 'g')}</div>`).join('')}` : empty('No run yet') + '')}
+   ${card('Last run', last.time ? `<div class="row"><span class="t">${E(dt(last.time))}${last.live ? '' : ' · dry run'}</span></div>${last.skipped ? `<div class="row am">${E(last.skipped)}</div>` : Object.entries(last.guests || {}).map(([g, r]) => `<div class="row"><span class="t">${E(guestName(g))}<div class="d">${r.requested ? `${E(r.installed ?? 0)} of ${E(r.requested)} updates installed` : 'nothing to install'}${r.health ? ' · health ' + E(r.health) : ''}${r.reboot_required ? ' · reboot needed' : ''}</div></span>${r.rolled_back ? pill('rolled back', 'r') : pill('ok', 'g')}</div>`).join('')}` : empty('No run yet') + '')}
    ${card('Rules', `<div class="row"><span class="t">Schedule<div class="d">daily ${E((ap.config || {}).time || '05:30')} · waits for backups (up to ${E((ap.config || {}).wait_for_backup_minutes || 60)} min)</div></span></div><div class="row"><span class="t">Order<div class="d">${E(((ap.config || {}).guests || []).join(' → '))}</div></span></div><div class="row"><span class="t">Safety<div class="d">snapshot first · health check · roll back if worse · keep 2 snapshots</div></span></div><div class="cb">${jb('Run auto-patch now', 'autopatch_now', {})}</div>`)}
   </div></div>`;
 };
@@ -297,8 +302,8 @@ PG.backups = async () => {
   const b = M.backups, ig = INV.guests || {}, nob = (INV.policy || {}).no_backup || [];
   const ev = await cached('ev30', '/api/v1/events?hours=840', 120);
   const drills = ev.rows.filter(e => e.kind === 'ACTION' && /^drill/.test(e.msg));
-  const lastDrill = drills[0];
-  const dd = lastDrill ? Math.floor((now() - lastDrill.t) / 86400) : null;
+  const lastDrill = drills[0], lastReal = drills.find(e => / → done$/.test(e.msg));          // a dry-run drill is not a real restore test
+  const dd = lastReal ? Math.floor((now() - lastReal.t) / 86400) : null;
   const opts = M.guests.filter(g => !nob.includes(g.id) && g.up).map(g => `<option value="${E(g.id)}">${E(g.title)}</option>`).join('');
   return `${head('Backups', '3-2-1: PBS on site, encrypted copy in Backblaze B2, verified nightly')}
   <div class="grid g5" data-s="margin-bottom:14px">
@@ -457,14 +462,16 @@ function drawNav(cur) {
 }
 function drawTop() {
   const lv = $('#lvl'), T = ME.threat || {level: 0, name: 'CALM'};
-  if (lv) { lv.className = 'lvl l' + T.level; lv.textContent = '● ' + (T.name || 'CALM').charAt(0) + (T.name || 'CALM').slice(1).toLowerCase(); lv.title = (T.reasons || []).join(' · ') || 'nothing unusual'; }
+  if (lv) { lv.className = 'lvl l' + T.level; lv.innerHTML = '●<span class="wide"> ' + E((T.name || 'CALM').charAt(0) + (T.name || 'CALM').slice(1).toLowerCase()) + '</span>'; lv.setAttribute('aria-label', 'Threat level ' + (T.name || 'CALM').toLowerCase()); lv.title = (T.reasons || []).join(' · ') || 'nothing unusual'; }
   if (!unlockedNow() && !document.body.classList.contains('locked') && !(location.hash || '').startsWith('#approve-')) { M = null; INV = null; lockScreen(); }
   const b = $('#sess'), left = ME.unlocked_until - now();
-  if (left > 0) { b.className = 'sess on'; b.innerHTML = `🔓 Unlocked · ${Math.ceil(left / 60)} min <span class="mut">Lock</span>`; }
-  else { b.className = 'sess'; b.textContent = '🔒 Locked · unlock'; }
+  if (left > 0) { b.className = 'sess on'; b.innerHTML = `🔓<span class="wide"> Unlocked ·</span> ${Math.ceil(left / 60)} min <span class="mut">Lock</span>`; }
+  else { b.className = 'sess'; b.innerHTML = '🔒<span class="wide"> Locked ·</span> unlock'; }
   const mm = $('#mm'), ml = ME.maint_until - now();
   mm.className = 'mm' + (ml > 0 ? ' on' : ''); mm.textContent = ml > 0 ? `Maintenance · ${Math.ceil(ml / 60)} min` : 'Maintenance off';
+  updLabel();
 }
+function updLabel() { const up = $('#upd'); if (up) up.textContent = LASTREF ? '· updated ' + (now() - LASTREF < 10 ? 'just now' : ago(LASTREF)) : ''; }
 let CUR = null, RENDERING = false;
 async function route(keepScroll) {
   const h = (location.hash || '#overview').slice(1);
@@ -474,16 +481,17 @@ async function route(keepScroll) {
   CUR = h;
   $('#nav').classList.remove('show');
   if (h.startsWith('approve-')) { document.body.classList.remove('locked'); $('#nav').innerHTML = ''; $('#crumb').innerHTML = '<b>Approve unlock</b>'; $('#view').innerHTML = await approvePage(h.slice(8)); return; }
+  if (key === 'lockdown') { document.body.classList.remove('locked'); $('#crumb').innerHTML = '<b>Lockdown</b>'; $('#view').innerHTML = await PG.lockdown(); return; }
   if (!unlockedNow()) { lockScreen(); return; }
   document.body.classList.remove('locked');
   if (!M || !INV) { $('#view').innerHTML = `<div class="loading">${ERR ? 'Waiting for data: ' + E(ERR) : 'Loading…'}</div>`; drawNav(key); return; }
   const title = key === 'machine' ? (arg === 'host' ? 'Proxmox host' : guestName(arg)) : TITLE[key];
-  $('#crumb').innerHTML = key === 'machine' ? `<button data-go="machines">Machines</button> / <b>${E(title)}</b>` : `<b>${E(title)}</b>`;
+  $('#crumb').innerHTML = (key === 'machine' ? `<button data-go="machines">Machines</button> / <b>${E(title)}</b>` : `<b>${E(title)}</b>`) + ' <span class="mut sm" id="upd"></span>'; updLabel();
   drawNav(key === 'machine' ? 'machines' : key);
   const v = $('#view'), st = v.scrollTop, focusId = document.activeElement && document.activeElement.id, caret = focusId && document.activeElement.selectionStart;
   if (RENDERING) return; RENDERING = true;
   try { v.innerHTML = await PG[key](arg); }
-  catch (e) { v.innerHTML = `<div class="banner bad"><div class="dot"></div><div class="t"><b>This page could not load</b><div class="d">${E(e.message)}</div></div></div>`; }
+  catch (e) { v.innerHTML = `<div class="banner bad"><div class="dot"></div><div class="t"><b>This page could not load</b><div class="d">${E(key)}: ${E(e && (e.message || e.name) || 'unknown error')}</div></div><button class="btn" data-act="reload-page">Try again</button><button class="btn" data-act="hard-reload">Reload app</button></div>`; }
   finally { RENDERING = false; }
   if (keepScroll) v.scrollTop = st; else v.scrollTop = 0;
   if (focusId && $('#' + focusId)) { const el = $('#' + focusId); el.focus(); try { el.setSelectionRange(caret, caret); } catch (e) {} }
@@ -491,9 +499,11 @@ async function route(keepScroll) {
 addEventListener('hashchange', () => route(false));
 
 /* ---------------------------------------------------------------- jobs, codes, unlock */
-const DANGER = (t, p) => ['power', 'key_remove', 'end_sessions', 'quarantine', 'passkey_remove', 'playbook_set'].includes(t) || (t === 'snapshot' && ['rollback', 'delete'].includes(p.action)) || (t === 'lockdown' && !p.on);
-const READONLY = ['scan_network', 'lynis', 'health_now', 'exposure', 'ip_lookup', 'lock', 'redteam', 'compliance_now'];
-const LABEL = {update: 'Install updates', snapshot: 'Snapshot', power: 'Power', backup: 'Back up now', drill: 'Restore drill', scan_network: 'Scan network', known_device: 'Name device', silence: 'Silence alerts', tripwires: 'Deploy decoys', accept_change: 'Approve change', autopatch_now: 'Run auto-patch', health_now: 'Run health checks', maint: 'Maintenance mode', exposure: 'Outside check', ip_lookup: 'Look up IP', block_ip: 'Block IP at Cloudflare', unblock_ip: 'Unblock IP', svc_restart: 'Restart service', end_sessions: 'End all sessions', key_known: 'Name SSH key', key_remove: 'Remove SSH key', unlock: 'Unlock', lock: 'Lock', lynis: 'Lynis scan', passkey_register: 'Add passkey', passkey_remove: 'Remove passkey', lockdown: 'Lockdown', quarantine: 'Quarantine', heal_set: 'Self-healing', baseline_ok: 'Mark as normal', harden: 'Hardening', ssh_keep: 'Keep SSH change', redteam: 'Attack simulation', compliance_now: 'Compliance check', playbook_set: 'Playbook mode', playbook: 'Playbook'};
+const DANGER = (t, p) => ['power', 'key_remove', 'end_sessions', 'quarantine', 'passkey_remove', 'playbook_set', 'ext_token'].includes(t) || (t === 'snapshot' && ['rollback', 'delete'].includes(p.action)) || (t === 'lockdown' && !p.on) || (t === 'host_power' && ['shutdown', 'reboot'].includes(p.action));
+const READONLY = ['scan_network', 'lynis', 'health_now', 'exposure', 'ip_lookup', 'lock', 'redteam', 'compliance_now', 'hw_refresh'];
+const LABEL = {update: 'Install updates', snapshot: 'Snapshot', power: 'Power', backup: 'Back up now', drill: 'Restore drill', scan_network: 'Scan network', known_device: 'Name device', silence: 'Silence alerts', tripwires: 'Deploy decoys', accept_change: 'Approve change', autopatch_now: 'Run auto-patch', health_now: 'Run health checks', maint: 'Maintenance mode', exposure: 'Outside check', ip_lookup: 'Look up IP', block_ip: 'Block IP at Cloudflare', unblock_ip: 'Unblock IP', svc_restart: 'Restart service', end_sessions: 'End all sessions', key_known: 'Name SSH key', key_remove: 'Remove SSH key', unlock: 'Unlock', lock: 'Lock', lynis: 'Lynis scan', passkey_register: 'Add passkey', passkey_remove: 'Remove passkey', lockdown: 'Lockdown', quarantine: 'Quarantine', heal_set: 'Self-healing', baseline_ok: 'Mark as normal', harden: 'Hardening', ssh_keep: 'Keep SSH change', redteam: 'Attack simulation', compliance_now: 'Compliance check', playbook_set: 'Playbook mode', playbook: 'Playbook',
+  fan_mode: 'Fan mode', fan_custom: 'Custom fan speed', hw_refresh: 'Read sensors', host_power: 'Host power', ai_power: 'AI VM', ai_auto: 'AI auto-stop',
+  ai_explain: 'Explain alert', catchup: 'Catch up backups', mon_up: 'Start monitoring containers', hc: 'Outside watchdog', ext_token: 'Widget/Siri token'};
 function jobLabel(j) { const p = j.params || {}; let s = LABEL[j.type] || j.type; if (p.guest) s += ' · ' + guestName(String(p.guest)); if (p.guests) s += ' · ' + p.guests.map(guestName).join(', '); if (p.action) s += ' · ' + p.action; if (p.ip) s += ' · ' + p.ip; if (p.svc) s += ' · ' + p.svc; if (p.key) s += ' · ' + p.key; if (p.minutes != null) s += ' · ' + (p.minutes ? p.minutes + ' min' : 'off'); if (p.on != null) s += p.on ? ' · on' : ' · off'; if (p.name && j.type !== 'snapshot') s += ' · ' + p.name; return s; }
 async function waitJob(id, onDone) {
   for (let i = 0; i < 900; i++) {
@@ -517,8 +527,11 @@ function askCode(title, why) {
     ESC = () => done(null);
   });
 }
-async function unlock() {
-  const pr = await askProof('Unlock for ' + ((ME.threat || {}).level >= 1 ? 15 : (ME.unlock_minutes || 60)) + ' minutes', 'Checked on the host · dangerous actions still ask every time', {unlock: true});
+async function unlock(useCode) {
+  let pr = null;
+  // 13.0.1: Face ID / Touch ID straight away; the code (and phone approval) stay one tap away if you cancel
+  if (!useCode && (ME.passkeys || 0) > 0 && hasWebAuthn()) { try { pr = {passkey: await passkeyAssert()}; } catch (e) { pr = null; } }
+  if (!pr) pr = await askProof('Unlock for ' + ((ME.threat || {}).level >= 1 ? 15 : (ME.unlock_minutes || 60)) + ' minutes', 'Checked on the host · dangerous actions still ask every time', {unlock: true});
   if (!pr) return false;
   if (pr.phone) { await loadMe(); await refresh(true); toast('Unlocked from your phone', 'ok'); return true; }
   try {
@@ -619,11 +632,11 @@ function nameBox(title, label, value) {
   });
 }
 function cmds() {
-  const c = NAV.filter(n => n[1]).map(n => ['Go to ' + n[1], 'go:' + n[0]]);
+  const c = Object.keys(TITLE).filter(k => PG[k] && k !== 'lockdown').map(k => ['Go to ' + TITLE[k] + (SECOF[k] && SECOF[k] !== k ? ' · ' + (SECTIONS.find(s => s[0] === SECOF[k]) || [, ''])[1] : ''), 'go:' + k]);
   if (M) for (const g of [{id: 'host', title: 'Proxmox host'}, ...M.guests]) c.push(['Open ' + g.title, 'go:machine-' + g.id]);
   if (M) for (const g of M.guests.filter(g => g.up && g.sec)) c.push([`Patch ${g.title} (${g.sec} security)`, 'job:update:' + JSON.stringify({guests: [g.id], scope: 'security'})]);
   if (M) for (const g of M.guests.filter(g => g.up)) c.push(['Back up ' + g.title + ' now', 'job:backup:' + JSON.stringify({guest: g.id})], ['Snapshot ' + g.title, 'job:snapshot:' + JSON.stringify({guest: g.id, action: 'create', name: 'sc-manual-' + new Date().toISOString().slice(0, 10)})]);
-  c.push(['Scan network', 'job:scan_network:{}'], ['Check exposure from outside', 'job:exposure:{}'], ['Run health checks', 'job:health_now:{}'], ['Maintenance mode for 1 hour', 'job:maint:{"minutes":60}'], ['Maintenance mode off', 'job:maint:{"minutes":0}'],
+  c.push(['Scan network', 'job:scan_network:{}'], ['Check exposure from outside', 'job:exposure:{}'], ['Run health checks', 'job:health_now:{}'], ['Maintenance mode for 1 hour', 'job:maint:{"minutes":60}'], ['Maintenance mode off', 'job:maint:{"minutes":0}'], ['Start the AI VM', 'job:ai_power:{"action":"start"}'], ['Catch up backups (backup + off-site copy)', 'job:catchup:{"what":"both"}'], ['Lockdown', 'go:lockdown'],
     [unlockedNow() ? 'Lock now' : 'Unlock', unlockedNow() ? 'act:lock' : 'act:unlock'], ['Unknown devices', 'go:network'], ['Printable weekly report', 'act:report']);
   return c;
 }
@@ -655,6 +668,7 @@ document.addEventListener('click', async e => {
   else if (k === 'nav') { $('#nav').classList.toggle('show'); }
   else if (k === 'palette') palette();
   else if (k === 'sess') unlockedNow() ? lock() : unlock();
+  else if (k === 'sess-code') unlock(true);
   else if (k === 'maint') runJob('maint', {minutes: ME.maint_until > now() ? 0 : 60});
   else if (k === 'ip') ipDrawer(d.ip);
   else if (k === 'job') { let p = {}; try { p = JSON.parse(d.params || '{}'); } catch (er) {} runJob(d.type, p, {confirm: d.confirm}); }
@@ -781,6 +795,7 @@ function lockScreen() {
   $('#view').innerHTML = `<div class="skelpage">${Array.from({length: 9}, (_, i) => `<div class="skel b${i % 3}"></div>`).join('')}</div>
     <div class="lockcard"><div class="logo big">${ic('sh')}</div><h1>Security Command is locked</h1><div class="sub">${ME.lockdown ? '<b class="rd">LOCKDOWN is on.</b> ' : ''}Threat level <b class="${['ok', 'am', 'rd', 'rd'][(ME.threat || {}).level || 0]}">${E((ME.threat || {}).name || 'CALM')}</b></div>
     <button class="btn p big" data-act="sess">${(ME.passkeys || 0) > 0 && hasWebAuthn() ? 'Unlock with passkey' : 'Unlock'}</button>
+    ${(ME.passkeys || 0) > 0 && hasWebAuthn() ? '<div data-s="margin-top:10px"><button class="lnk" data-act="sess-code">Use a code instead</button></div>' : ''}
     <div class="mut sm" data-s="margin-top:14px">Nothing is shown or sent to this browser until you unlock.</div></div>`;
 }
 
@@ -957,6 +972,333 @@ document.addEventListener('input', e => { if (e.target.id === 'rpr') { CACHE._rp
 /* 3D lab map: start when the page is shown */
 new MutationObserver(() => { const c = document.getElementById('c3d'); if (c && !c.dataset.on && window.LAB3D) { c.dataset.on = 1; window.LAB3D(c, M, INV); } }).observe(document.getElementById('view'), {childList: true});
 
+/* ================================================================ 13.0: sections with tabs, phone tab bar, new pages.
+   Same rules as everything above: server text goes through E(), no inline handlers, layout via data-s. */
+Object.assign(I, {
+  hw: '<rect x="4" y="4" width="8" height="8" rx="1"/><path d="M6 1.5v2.5M10 1.5v2.5M6 12v2.5M10 12v2.5M1.5 6H4M1.5 10H4M12 6h2.5M12 10h2.5"/>',
+  ai: '<path d="M8 2l1.5 3.5L13 7l-3.5 1.5L8 12l-1.5-3.5L3 7l3.5-1.5z"/>',
+  more: '<circle cx="3.5" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12.5" cy="8" r="1"/>',
+  pw: '<path d="M8 2v6"/><path d="M4.5 4.5a5 5 0 1 0 7 0"/>',
+  flask: '<path d="M6 2h4M7 2v4l-4 7a1 1 0 0 0 1 1.5h8a1 1 0 0 0 1-1.5l-4-7V2"/>'});
+const SECTIONS = [
+  ['overview', 'Overview', 'home', ['overview', 'morning']],
+  ['machines', 'Machines', 'srv', ['machines']],
+  ['hardware', 'Hardware', 'hw', ['hardware']],
+  ['backups', 'Backups', 'db', ['backups', 'welcome', 'away']],
+  ['updates', 'Updates', 'dl', ['updates']],
+  ['security', 'Security', 'sh', ['threat', 'logins', 'keys', 'defence']],
+  ['network', 'Network', 'net', ['network', 'exposure', 'flows', 'lab3d']],
+  ['integrity', 'Integrity', 'dif', ['changes', 'baselines', 'tripwires']],
+  ['defend', 'Defence', 'wr', ['playbooks', 'healing', 'deception', 'fixes']],
+  ['testing', 'Testing', 'flask', ['compliance', 'redteam', 'replay']],
+  ['activity', 'Activity', 'job', ['jobs', 'audit', 'report']],
+  ['settings', 'Settings', 'cog', ['prefs', 'devices', 'wall']]];
+Object.assign(TITLE, {hardware: 'Hardware', welcome: 'Welcome back', away: 'Going away', devices: 'Phones and devices', more: 'More',
+  defence: 'Firewall and blocks', prefs: 'Settings', morning: 'While you were asleep', lockdown: 'Lockdown'});
+const SECOF = {}; SECTIONS.forEach(s => s[3].forEach(p => { SECOF[p] = s[0]; })); SECOF.machine = 'machines'; SECOF.more = 'more'; SECOF.lockdown = 'security';
+const TABS = [['overview', 'Overview', 'home'], ['machines', 'Guests', 'srv'], ['backups', 'Backups', 'db'], ['threat', 'Security', 'sh'], ['more', 'More', 'more']];
+const V13 = () => (INV && INV.v13) || {};
+const FANLBL = {standard: 'Standard', optimal: 'Optimal', heavyio: 'Heavy IO', full: 'Full'};
+const afterHead = (h, extra) => { const i = h.indexOf('<div class="sp">'); const j = i < 0 ? -1 : h.indexOf('</div></div>', i); return j < 0 ? extra + h : h.slice(0, j + 12) + extra + h.slice(j + 12); };
+const tabStrip = page => { const s = SECTIONS.find(x => x[3].includes(page)); if (!s || s[3].length < 2) return '';
+  return `<div class="tabsx" role="tablist">${s[3].map(p => `<button role="tab" data-go="${p}" class="${p === page ? 'on' : ''}" aria-selected="${p === page}">${E(TITLE[p] || p)}</button>`).join('')}</div>`; };
+const sevC = s => s === 'critical' ? 'rd' : 'am';
+const slow = t => t ? ago(t) : '—';
+
+/* navigation: 12 sections instead of 30 items; badges add up per section */
+drawNav = function (cur) {
+  const b = badges(), age = M ? M.runner_age : null, sec = SECOF[cur] || cur;
+  const sb = {}; SECTIONS.forEach(s => { let n = 0, r = false; s[3].forEach(p => { if (b[p]) { n += +b[p][1] || 0; r = r || b[p][0] === 'r'; } }); if (n) sb[s[0]] = [r ? 'r' : '', n]; });
+  $('#nav').innerHTML = `<div class="brand"><div class="logo">${ic('sh')}</div>STRAWHATS<span class="mut" data-s="font-weight:400;font-size:12px;margin-left:auto">v${E((ME.version || '').split('.')[0])}</span></div>` +
+    SECTIONS.map(s => `<button class="sect ${sec === s[0] ? 'on' : ''}" data-go="${s[3][0]}"${sec === s[0] ? ' aria-current="page"' : ''}>${ic(s[2])}${E(s[1])}${sb[s[0]] ? `<span class="bd ${sb[s[0]][0]}">${E(sb[s[0]][1])}</span>` : ''}</button>`).join('') +
+    `<div class="foot">runner <span class="${age != null && age < 180 ? 'ok' : 'rd'}">● ${age == null ? 'not connected' : Math.round(age) + 's'}</span> · checks every 5 min</div>`;
+  const tb = $('#tabbar');
+  if (tb) { const on = cur === 'more' ? 'more' : TABS.find(t => SECOF[t[0]] === sec) ? TABS.find(t => SECOF[t[0]] === sec)[0] : 'more';
+    tb.innerHTML = TABS.map(t => `<button data-go="${t[0]}" class="${t[0] === on ? 'on' : ''}"${t[0] === on ? ' aria-current="page"' : ''}>${ic(t[2])}${E(t[1])}</button>`).join(''); }
+  document.title = (TITLE[cur] || 'Security Command') + ' · STRAWHATS';
+};
+const withTabs = k => { const f = PG[k]; if (!f || f.__tabs) return; PG[k] = async (...a) => { const h = await f(...a); return afterHead(h, tabStrip(k)); }; PG[k].__tabs = 1; };
+
+/* ---- More (phone) */
+PG.more = async () => `${head('More', 'Everything that is not on the tab bar')}
+  <div class="grid g2" data-s="margin-bottom:14px"><button class="btn big" data-go="welcome">Welcome back</button><button class="btn big" data-go="away">Going away</button></div>
+  <section class="card">${SECTIONS.filter(s => !['overview', 'machines', 'backups', 'security'].includes(s[0])).map(s => `<button class="row sect" data-go="${s[3][0]}">${ic(s[2])}<span class="t">${E(s[1])}<div class="d">${E(moreSub(s))}</div></span><span class="mut">›</span></button>`).join('')}</section>`;
+function moreSub(s) {
+  const v = V13(), hw = v.hw || {};
+  if (s[0] === 'hardware') return [hw.nvme_c != null ? `NVMe ${hw.nvme_c} °C` : '', hw.fan_mode ? `fans ${FANLBL[hw.fan_mode] || hw.fan_mode}` : ''].filter(Boolean).join(' · ') || 'Sensors, fans, host power';
+  if (s[0] === 'updates') { const n = M.guests.reduce((t, g) => t + (g.up ? g.sec || 0 : 0), M.host.sec || 0); return n ? `${n} security update${n > 1 ? 's' : ''} waiting` : 'Everything up to date'; }
+  return s[3].map(p => TITLE[p] || p).join(', ');
+}
+
+/* ---- Overview: health score, catch-up nudge, AI and host power tiles on top of the v12 overview */
+const _ov13 = PG.overview;
+PG.overview = async () => {
+  const h = await _ov13(), v = V13(), ai = v.ai || {}, hw = v.hw || {}, boot = v.boot || {};
+  const sh = (M.score_history || []).slice(-168), pts = sh.map((p, i) => `${(i / Math.max(1, sh.length - 1) * 120).toFixed(1)},${(38 - (p[1] || 0) / 100 * 34).toFixed(1)}`).join(' ');
+  const welcome = boot.booted && now() - boot.booted < 86400 && (ME.welcome_dismissed || 0) !== boot.booted;
+  const hp = v.host_pending;
+  const strip = `${welcome ? `<div class="banner"><div class="dot"></div><div class="t"><b>Welcome back: STRAWHATS started ${E(ago(boot.booted))}</b><div class="d">Check the services, resume the watchdog and catch up the backups.</div></div><button class="btn p" data-go="welcome">Open checklist</button><button class="btn" data-act="welcome-dismiss">Not now</button></div>` : ''}
+  ${hp && hp.at > now() ? `<div class="banner bad"><div class="dot"></div><div class="t"><b>The host will ${E(hp.action === 'reboot' ? 'restart' : 'shut down')} in ${E(Math.round(hp.at - now()))} s</b></div>${jb('Cancel', 'host_power', {action: 'cancel'}, 'p')}</div>` : ''}
+  <div class="grid g3" data-s="margin-bottom:14px">
+    <section class="card"><div class="cb"><div class="mut sm">Health · last 7 days</div><div data-s="display:flex;align-items:center;gap:12px"><b class="mono" data-s="font-size:20px;font-weight:500">${sh.length ? E(Math.min(...sh.map(p => p[1] || 0))) + '–' + E(Math.max(...sh.map(p => p[1] || 0))) : '—'}</b>
+      ${sh.length > 2 ? `<svg viewBox="0 0 122 40" data-s="width:120px;height:40px;margin-left:auto" role="img" aria-label="Health over the last week"><polyline points="${pts}" fill="none" stroke="#6e6e76" stroke-width="1.6"/></svg>` : ''}</div></div></section>
+    <section class="card"><div class="cb"><div class="mut sm">AI VM</div><b data-s="font-size:20px;font-weight:500">${ai.running ? (ai.ready ? 'On' : 'Starting…') : 'Off'}</b><div data-s="margin-top:6px">${ai.running ? `<button class="btn s" data-act="open-ai">Open chat ↗</button> ${jb('Stop', 'ai_power', {action: 'stop'}, 's')}` : jb('Start', 'ai_power', {action: 'start'}, 's')}</div></div></section>
+    <section class="card"><div class="cb"><div class="mut sm">Hardware</div><b class="mono" data-s="font-size:20px;font-weight:500">${hw.nvme_c != null ? E(hw.nvme_c) + ' °C' : '—'}</b><div class="mut sm">NVMe · fans ${E(FANLBL[hw.fan_mode] || hw.fan_mode || '—')}</div></div></section>
+  </div>`;
+  return afterHead(h, strip);
+};
+
+/* ---- machine page: active alerts with plain English + Explain */
+const _mach13 = PG.machine;
+PG.machine = async id => {
+  const h = await _mach13(id);
+  const g = id === 'host' ? {alert_rows: M.host_alerts || []} : (M.guests.find(x => x.id === id) || {});
+  const rows = g.alert_rows || [], ai = V13().ai || {};
+  let extra = '';
+  if (ai.vm && String(ai.vm) === String(id)) {
+    extra = card('Local AI', `<div class="row"><span class="${ai.running ? (ai.ready ? 'ok' : 'am') : 'mut'}">●</span><span class="t">${ai.running ? (ai.ready ? 'On: model loaded' : 'Starting…') : 'Off'}<div class="d">${E(ai.model || '')}${ai.running && ai.since ? ' · on for ' + E(dur(now() - ai.since)) : ''}</div></span>
+      ${ai.running ? `<button class="btn s" data-act="open-ai">Open chat ↗</button> ${jb('Stop', 'ai_power', {action: 'stop'}, 's')}` : jb('Start', 'ai_power', {action: 'start'}, 's p')}</div>
+      <div class="row"><span class="t">Switch off when idle<div class="d">After ${E(ai.idle_minutes || 60)} min with no chat or explain</div></span><button class="tog ${ai.auto_stop ? 'on' : ''}" aria-pressed="${!!ai.auto_stop}" aria-label="Switch off when idle" data-act="job" data-type="ai_auto" data-params="${E(JSON.stringify({on: !ai.auto_stop}))}"></button></div>`);
+  }
+  if (!rows.length) return extra ? afterHead(h, extra) : h;
+  return afterHead(h, extra + card('Active alerts', rows.map(a => `<div class="row"><span class="${sevC(a.sev)}">●</span><span class="t"><b>${E(a.name)}</b><div class="d">${E(a.summary || 'No description for this alert yet.')}${a.since ? ' · since ' + E(ago(a.since)) : ''}</div></span>${explainBtn(a)}</div>`).join('')));
+};
+const explainBtn = a => { const ai = V13().ai || {};
+  return `<button class="btn s" data-act="explain" data-name="${E(a.name)}" data-text="${E((a.summary || '') + (a.count ? ` (${a.count} series)` : ''))}">${ai.running ? 'Explain' : 'Start AI and explain'}</button>`; };
+
+/* ---- backups: backup-wide alerts, PBS health, catch-up */
+const _bk13 = PG.backups;
+PG.backups = async () => {
+  const h = await _bk13(), v = V13(), p = v.pbs || {}, c = v.catchup || {};
+  const al = M.backup_alerts || [];
+  const top = `${al.length ? card('Backup alerts', al.map(a => `<div class="row"><span class="${sevC(a.sev)}">●</span><span class="t"><b>${E(a.name)}</b><div class="d">${E(a.summary)}${a.count > 1 ? ` · reported for ${E(a.count)} guests, one problem` : ''}</div></span>${explainBtn(a)}</div>`).join('')) : ''}
+  <div class="grid g2" data-s="margin-bottom:14px">${card('Catch up', `<div class="row"><span class="t">Back up every guest now<div class="d">Same guests and storage as the nightly job</div></span>${jb('Back up', 'catchup', {what: 'backup'}, 's')}</div>
+    <div class="row"><span class="t">Copy to the off-site store<div class="d">Waits until the new backups are verified, then runs the sync job</div></span>${jb('Copy', 'catchup', {what: 'sync'}, 's')}</div>
+    <div class="row"><span class="t">Both, in order</span>${jb('Do both', 'catchup', {what: 'both'}, 's p')}</div>
+    ${c.state && c.state !== 'idle' ? `<div class="row"><span class="${c.state === 'done' ? 'ok' : c.state === 'failed' ? 'rd' : 'am'}">●</span><span class="t">${E(c.state === 'running' ? (c.detail || 'working') : c.state === 'done' ? 'Finished ' + slow(c.ended) : 'Failed: ' + (c.detail || ''))}<div class="d mono">${E((c.log || []).slice(-3).join(' · '))}</div></span></div>` : `<div class="row d">${mode('catchup') === 'live' ? 'Nothing running. Press a button above: its progress shows here and updates every 20 seconds.' : 'The catch-up module is in dry run: the buttons only show what they would do.'}</div>`}`)}
+  ${card('Backup server checks', p.error ? `<div class="row"><span class="am">●</span><span class="t">Could not read PBS<div class="d">${E(p.error)}</div></span></div>` :
+    `<div class="row"><span class="${p.verify_new ? 'ok' : 'am'}">●</span><span class="t">New backups verified straight away<div class="d">${p.verify_new ? 'on' : 'off: turn on Verify New Snapshots'}</div></span></div>
+     ${(p.verify_jobs || []).map(j => `<div class="row"><span class="${j.ignore_verified ? 'ok' : 'am'}">●</span><span class="t">Verify job ${E(j.id)}<div class="d">${j.ignore_verified ? 'skips verified backups' : 're-checks everything every night'} · ${E(j.schedule)}</div></span></div>`).join('')}
+     ${(p.sync_jobs || []).map(j => `<div class="row"><span class="${j.verified_only && j.encrypted_only ? 'ok' : 'am'}">●</span><span class="t">Off-site copy to ${E(j.target)}<div class="d">${j.verified_only ? 'verified only' : 'copies unverified too'} · ${j.encrypted_only ? 'encrypted only' : 'unencrypted allowed'} · ${E(j.schedule)}</div></span></div>`).join('') || '<div class="row"><span class="am">●</span><span class="t">No off-site sync job found</span></div>'}
+     <div class="row d">Checked ${E(slow(p.time))}</div>`)}</div>`;
+  return afterHead(h, top);
+};
+
+/* ---- hardware */
+PG.hardware = async () => {
+  const hw = V13().hw || {}, pwr = INV.power || {}, lim = hw.limits || {}, fc = hw.custom;
+  const fans = hw.fans || [], temps = hw.temps || [];
+  const tc = t => t >= 70 ? 'rd' : t >= 60 ? 'am' : '';
+  const off = hw.bmc_clock_off_s;
+  const clock = off != null && Math.abs(off) > 600 ? `<div class="banner"><div class="dot"></div><div class="t"><b>The BMC clock is wrong by ${E(dur(Math.abs(off)))}</b><div class="d">New hardware events get the wrong date. Set the time on the BMC page (Configuration → Date and Time → NTP).</div></div></div>` : '';
+  return `${head('Hardware', 'Read through the board itself (in-band IPMI) · no network path to the BMC needed', jb('Refresh', 'hw_refresh', {}, ''))}
+  ${hw.error ? `<div class="banner bad"><div class="dot"></div><div class="t"><b>Sensors not readable</b><div class="d">${E(hw.error)}</div></div></div>` : ''}${clock}
+  <div class="kv" data-s="margin-bottom:14px">
+    <div><small>NVMe (hottest drive)</small><b class="${tc(hw.nvme_c)}">${hw.nvme_c != null ? E(hw.nvme_c) + ' °C' : '—'}</b></div>
+    <div><small>CPU</small><b class="${tc(hw.cpu_c)}">${hw.cpu_c != null ? E(hw.cpu_c) + ' °C' : '—'}</b></div>
+    <div><small>Power</small><b>${pwr.watts != null ? E(pwr.watts) + ' W' : '—'}</b></div>
+    <div><small>Cost / month</small><b>${pwr.month_gbp != null ? '£' + E(pwr.month_gbp) : '—'}</b></div></div>
+  <div class="grid g2">
+  ${card('Fans', `<div class="row"><span class="t">Fan mode<div class="d">${fc ? `Custom ${E(fc.pct)} % until ${E(hm(fc.until))} · the watchdog puts it back if the NVMe reaches ${E(lim.nvme_max_c)} °C or the CPU ${E(lim.cpu_max_c)} °C` : `${E(FANLBL[hw.fan_mode] || 'Unknown')}: the board sets the speed from the temperatures`}</div></span></div>
+    ${hw.fan_mode_supported === false ? '<div class="row d">This board did not answer the fan-mode command: change it on the BMC page instead.</div>' :
+      `<div class="cb"><div class="seg" role="group" aria-label="Fan mode">${[['standard', 'Standard'], ['optimal', 'Optimal'], ['heavyio', 'Heavy IO'], ['full', 'Full']].map(([k, l]) => `<button data-act="fan-mode" data-mode="${k}" class="${!fc && hw.fan_mode === k ? 'on' : ''}" aria-pressed="${!fc && hw.fan_mode === k}">${l}</button>`).join('')}</div></div>
+      <div class="row"><span class="t">Custom speed<div class="d">${E(lim.min_pct || 35)}–100 %, for 5 minutes to 24 hours, with the temperature watchdog</div></span><button class="btn s" data-act="fan-custom">Set…</button></div>`}
+    ${fans.map(f => `<div class="row"><span class="t">${E(f.name)}</span><b class="mono">${E(f.value)} RPM</b></div>`).join('')}`)}
+  ${card('Temperatures', temps.map(t => `<div class="row"><span class="t">${E(t.name)}</span><b class="mono ${tc(t.value)}">${E(t.value)} °C</b></div>`).join('') || empty('No readings'))}
+  ${card('Hardware events', (hw.events || []).slice().reverse().slice(0, 10).map(e => `<div class="row"><span class="t">${E(e.sensor)}<div class="d">${E(e.event)}</div></span><span class="mut sm">${E(e.date)} ${E(e.time)}</span></div>`).join('') || empty('None'))}
+  ${card('Host power', `<div class="row"><span class="t">Restart or shut down the Proxmox host<div class="d">Every guest stops first. Power-on afterwards only from the BMC page (via the EdgeRouter): this app is off while the host is off.</div></span></div>
+    <div class="cb" data-s="display:flex;gap:8px">${v13HostBtn('reboot', 'Restart…', '')}${v13HostBtn('shutdown', 'Shut down…', 'd')}</div>
+    <div class="row d">Module: ${E(mode('host'))}${mode('host') !== 'live' ? ' (DRY RUN: turn it to live on the host to allow this)' : ''}${V13().cold_restart ? ' · restarts are cold power cycles through the BMC' : ''}</div>`)}
+  </div>`;
+};
+const v13HostBtn = (act, label, cls) => `<button class="btn ${cls}" data-act="host-power" data-a="${act}">${label}</button>`;
+
+/* ---- Welcome back / Going away: buttons, one per step, plus "all in order" */
+const stepRow = (n, cls, title, sub, btn) => `<li><span class="n ${cls}">${cls === 'ok' ? '✓' : n}</span><span class="t">${E(title)}<small class="${cls === 'ok' ? 'ok' : cls === 'am' ? 'am' : cls === 'rd' ? 'rd' : 'mut'}">${E(sub)}</small></span>${btn}</li>`;
+function welcomeSteps() {
+  const v = V13(), mon = v.mon || {}, hc = v.hc || {}, b = M.backups || {}, c = v.catchup || {};
+  const cont = mon.containers || {}, down = Object.keys(cont).filter(k => cont[k] !== 'running');
+  const apps = ((INV.health || {}).checks || []).filter(x => !x.ok).map(x => x.name);
+  const age = b.last_ts ? now() - b.last_ts : 1e9, oage = b.offsite_ts ? now() - b.offsite_ts : 1e9;
+  const s = [];
+  s.push(['services', down.length || apps.length || mon.error ? 'am' : 'ok', 'Services', mon.error ? mon.error : down.length ? `${down.join(', ')} not running` : apps.length ? `${apps.join(', ')} not answering` : `all ${Object.keys(cont).length} monitoring containers and ${((INV.health || {}).checks || []).length} apps up`, down.length ? jb('Start them', 'mon_up', {}, 's') : '']);
+  s.push(['watchdog', hc.error ? '' : hc.status === 'paused' ? 'am' : hc.status === 'up' ? 'ok' : 'am', 'Outside watchdog', hc.error ? 'healthchecks.io not connected (see the guide)' : hc.status === 'paused' ? 'paused at healthchecks.io' : 'status: ' + (hc.status || '?'), !hc.error && hc.status === 'paused' ? jb('Resume', 'hc', {action: 'resume'}, 's') : '']);
+  s.push(['backup', age < 26 * 3600 ? 'ok' : 'am', 'Back up all guests', b.last_ts ? 'last backup ' + ago(b.last_ts) : 'no backup seen', c.state === 'running' ? '<span class="mut sm">running…</span>' : age < 26 * 3600 ? '' : jb('Back up', 'catchup', {what: 'backup'}, 's')]);
+  s.push(['sync', oage < 30 * 3600 ? 'ok' : 'am', 'Copy to the off-site store', b.offsite_ts ? 'off-site copy ' + ago(b.offsite_ts) : 'no off-site copy seen', c.state === 'running' ? '' : oage < 30 * 3600 ? '' : jb('Copy', 'catchup', {what: 'sync'}, 's')]);
+  s.push(['maint', ME.maint_until > now() ? 'am' : 'ok', 'Maintenance mode', ME.maint_until > now() ? 'still on: alerts are muted' : 'off: alerts reach you', ME.maint_until > now() ? jb('Turn off', 'maint', {minutes: 0}, 's') : '']);
+  return s;
+}
+PG.welcome = async () => {
+  const st = welcomeSteps(), boot = V13().boot || {}, todo = st.filter(x => x[1] !== 'ok' && x[4]);
+  return `${head('Welcome back', boot.booted ? `STRAWHATS started ${E(ago(boot.booted))}` : 'After the server has been off')}
+  <section class="card"><div class="cb"><ol class="steps">${st.map((x, i) => stepRow(i + 1, x[1], x[2], x[3], x[4])).join('')}</ol></div></section>
+  <div data-s="display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap"><button class="btn big p" data-act="welcome-all" ${todo.length ? '' : 'disabled'}>Do all in order</button><span class="mut sm">${todo.length ? 'Runs every open step, one after another; each turns green here.' : 'Nothing left to do.'}</span>
+  ${boot.booted ? '<button class="btn" data-act="welcome-dismiss">Hide the reminder</button>' : ''}</div>`;
+};
+PG.away = async () => {
+  const hc = V13().hc || {}, b = M.backups || {}, age = b.last_ts ? now() - b.last_ts : 1e9, mo = ME.maint_until > now() + 86400;
+  return `${head('Going away', 'Switch STRAWHATS off cleanly so nothing makes a fuss while it is off')}
+  <section class="card"><div class="cb"><ol class="steps">
+   ${stepRow(1, age < 12 * 3600 ? 'ok' : 'am', 'Fresh backup', b.last_ts ? 'last backup ' + ago(b.last_ts) : 'none seen', jb(age < 12 * 3600 ? 'Again' : 'Back up', 'catchup', {what: 'both'}, 's'))}
+   ${stepRow(2, mo ? 'ok' : '', 'Maintenance mode', mo ? 'on until you are back' : 'mutes alerts until you are back (up to 7 days)', mo ? '' : jb('Turn on', 'maint', {minutes: 10080}, 's'))}
+   ${stepRow(3, hc.status === 'paused' ? 'ok' : '', 'Outside watchdog', hc.error ? 'healthchecks.io not connected' : hc.status === 'paused' ? 'paused' : 'pause healthchecks.io', !hc.error && hc.status !== 'paused' ? jb('Pause', 'hc', {action: 'pause'}, 's') : '')}
+   ${stepRow(4, 'rd', 'Shut down the host', 'opens the confirm sheet', v13HostBtn('shutdown', 'Shut down…', 's d'))}
+  </ol></div></section>
+  <div class="banner" data-s="margin-top:14px"><div class="dot"></div><div class="t"><b>When you are back</b><div class="d">Power on from the BMC page (via the EdgeRouter), then open this app: the Welcome back checklist appears by itself.</div></div></div>
+  <div data-s="margin-top:14px"><button class="btn big d" data-act="away-all">Do 2 and 3, then shut down…</button></div>`;
+};
+
+/* ---- phones and devices: notifications, widget/Siri tokens */
+PG.devices = async () => {
+  const subs = await cached('subs', '/api/v1/push/subs', 10), toks = V13().ext_tokens || [];
+  const canPush = 'serviceWorker' in navigator && 'PushManager' in window && window.isSecureContext;
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  return `${head('Phones and devices', 'Notifications, the Home Screen app and the widget/Siri tokens')}
+  <div class="grid g2">
+  ${card('Notifications on this device', `${!standalone && /iPhone|iPad/.test(navigator.userAgent) ? '<div class="row d">On iPhone, first add this page to your Home Screen (Share → Add to Home Screen) and open it from there: Apple only allows notifications for Home Screen apps.</div>' : ''}
+    <div class="row"><span class="t">Push notifications<div class="d">The notification only says what kind of thing happened; the details stay in the app behind your passkey.</div></span>${canPush && subs.key ? '<button class="btn s p" data-act="push-on">Turn on</button>' : `<span class="mut sm">${canPush ? 'waiting for the runner' : 'not supported here'}</span>`}</div>
+    ${(subs.rows || []).map(x => `<div class="row"><span class="ok">●</span><span class="t">${E(x.name)}<div class="d">${E(x.service)} · since ${E(ago(x.t))}</div></span><button class="btn s d" data-act="push-off" data-id="${E(x.id)}">Remove</button></div>`).join('')}
+    ${(subs.rows || []).length ? '<div class="cb"><button class="btn s" data-act="push-test">Send a test</button></div>' : ''}`)}
+  ${card('Widget and Siri tokens', `<div class="row d">For the Scriptable widget and Siri Shortcuts, which can't use your passkey. A token can only do what you tick: read the status, start the AI VM, or switch maintenance on/off. Nothing else.</div>
+    ${toks.map(t => `<div class="row"><span class="t">${E(t.name)}<div class="d">${E((t.scopes || []).join(', '))} · made ${E(ago(t.created))}</div></span>${jb('Revoke…', 'ext_token', {action: 'revoke', id: t.id}, 's d', `Revoke "${t.name}"? Widgets and shortcuts using it stop working.`)}</div>`).join('') || empty('No tokens yet')}
+    <div class="cb"><button class="btn p" data-act="tok-new">New token…</button> <a class="btn" href="/static/widget.js" download="strawhats-widget.js">Widget script</a></div>
+    ${CACHE._tokNew ? `<div class="banner ok"><div class="dot"></div><div class="t"><b>Copy it now: it is shown only once</b><div class="d mono" data-s="word-break:break-all">${E(CACHE._tokNew)}</div></div></div>` : ''}`)}
+  </div>`;
+};
+
+/* ---- lockdown sheet (Siri "STRAWHATS lockdown" opens /#lockdown; turning it on still needs Face ID) */
+PG.lockdown = async () => `${head('Lockdown', 'Locks every browser and refuses every action until you turn it off on the host-checked passkey')}
+  <div class="sheet"><b>Lock everything down?</b><div class="mut" data-s="margin:6px 0 14px">Every unlocked browser is locked and every action is refused. Turning it off needs your passkey or code.</div>
+  <button class="btn big d" data-act="lockdown-go">Lock down with Face ID</button> <button class="btn big" data-go="overview">Cancel</button></div>`;
+
+/* ---- section tabs on every page that shares a section */
+SECTIONS.forEach(s => s[3].length > 1 && s[3].forEach(withTabs));
+
+/* ---- actions */
+function fanBox() {
+  return new Promise(resolve => {
+    const lim = (V13().hw || {}).limits || {}, mn = lim.min_pct || 35;
+    $('#modal').innerHTML = `<div class="ch">Custom fan speed</div><div class="cb"><label class="mut sm" for="fpct">Speed</label>
+      <div data-s="display:flex;gap:12px;align-items:center"><input id="fpct" class="range" type="range" min="${E(mn)}" max="100" step="5" value="50"><b class="mono" id="fpv">50 %</b></div>
+      <div class="mut sm" data-s="margin-top:12px">For</div><div data-s="display:flex;gap:8px;align-items:center">
+        <input id="fhh" type="number" inputmode="numeric" min="0" max="24" value="1" aria-label="Hours" data-s="width:72px"><span class="mut">h</span>
+        <input id="fmm" type="number" inputmode="numeric" min="0" max="59" step="5" value="0" aria-label="Minutes" data-s="width:72px"><span class="mut">min</span></div>
+      <div class="mut sm">5 minutes to 24 hours</div>
+      <div class="mut sm" data-s="margin-top:12px">If the NVMe reaches ${E(lim.nvme_max_c)} °C or the CPU ${E(lim.cpu_max_c)} °C, the fans go straight back to ${E(lim.safe_mode || 'heavyio')} and you get a push.</div>
+      <div data-s="display:flex;gap:8px;justify-content:flex-end;margin-top:16px"><button class="btn" id="fx">Cancel</button><button class="btn p" id="fy">Set</button></div></div>`;
+    openLayer('#modal');
+    const done = v => { closeLayers(); resolve(v); };
+    $('#fpct').addEventListener('input', () => { $('#fpv').textContent = $('#fpct').value + ' %'; });
+    $('#fx').addEventListener('click', () => done(null));
+    $('#fy').addEventListener('click', () => { const m = Math.round((+$('#fhh').value || 0) * 60 + (+$('#fmm').value || 0));
+      if (!(m >= 5 && m <= 1440)) return toast('Pick between 5 minutes and 24 hours', 'bad'); done({pct: +$('#fpct').value, minutes: m}); });
+    ESC = () => done(null);
+  });
+}
+function hostBox(act) {
+  return new Promise(resolve => {
+    const word = act === 'reboot' ? 'Restart' : 'Shut down';
+    $('#modal').innerHTML = `<div class="ch">${word} the Proxmox host</div><div class="cb"><div class="sheet">
+      <div class="row"><span class="am">!</span><span class="t">Every guest stops first. This app goes offline with the host.</span></div>
+      ${act === 'shutdown' ? '<div class="row"><span class="am">!</span><span class="t">Power-on afterwards only from the BMC page, via the EdgeRouter.</span></div>' : ''}
+      <label class="mut sm" for="hcf" data-s="display:block;margin:10px 0 6px">Type <b class="mono">strawhats</b> to confirm</label><input id="hcf" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="mut sm" data-s="margin-top:10px">Then your passkey or code. It happens 60 seconds later; until then you can cancel.</div>
+      <div data-s="display:flex;gap:8px;justify-content:flex-end;margin-top:14px"><button class="btn" id="hx">Cancel</button><button class="btn d" id="hy">${word}</button></div></div></div>`;
+    openLayer('#modal'); $('#hcf').focus();
+    const done = v => { closeLayers(); resolve(v); };
+    $('#hx').addEventListener('click', () => done(null));
+    $('#hy').addEventListener('click', () => { if ($('#hcf').value.trim() !== 'strawhats') return toast('Type strawhats to confirm', 'bad'); done('strawhats'); });
+    ESC = () => done(null);
+  });
+}
+let PCT = null;
+function powerCountdown(j, act) {
+  if (!j || j.status !== 'done' || !j.result || !j.result.at || j.result.cancelled) return;
+  const word = act === 'reboot' ? 'Restarting' : 'Shutting down', at = j.result.at;
+  $('#modal').innerHTML = `<div class="ch">${word} the host</div><div class="cb" data-s="text-align:center">
+    <b class="mono" id="pcn" data-s="font-size:56px;font-weight:500;display:block;margin:6px 0">60</b><div class="mut">seconds left · guests stop first</div>
+    <button class="btn big p" id="pcx" data-s="margin-top:18px;width:100%">Cancel</button></div>`;
+  openLayer('#modal');
+  const stop = () => { clearInterval(PCT); PCT = null; };
+  const tick = () => { const left = Math.max(0, Math.round(at - now())); const el = $('#pcn'); if (!el) return stop();
+    el.textContent = left; if (!left) { stop(); el.nextElementSibling.textContent = act === 'reboot' ? 'Restarting now. This app comes back in about 5 minutes.' : 'Shutting down now. Power on from the BMC page.'; $('#pcx').remove(); } };
+  stop(); tick(); PCT = setInterval(tick, 500);
+  $('#pcx').addEventListener('click', async () => { stop(); closeLayers(); await runJob('host_power', {action: 'cancel'}, {noUndo: true}); route(true); });
+  ESC = () => {};
+}
+async function explain(name, text) {
+  const ai = V13().ai || {};
+  if (!ai.running && !(await confirmBox('The AI VM is off. Start it (about a minute) and explain this alert? It switches itself off again after an hour without use.'))) return;
+  $('#drawer').innerHTML = `<div class="ch">Explain: ${E(name)}</div><div class="cb"><div class="mut">${ai.running ? 'Asking the local AI…' : 'Starting the AI VM, then asking… (about a minute)'}</div></div>`; openLayer('#drawer');
+  const j = await runJob('ai_explain', {name, text: text || '', start: !ai.running}, {noUndo: true, quiet: true});
+  if (!j) return;
+  $('#drawer').innerHTML = `<div class="ch">Explain: ${E(name)}</div><div class="cb">${j.status === 'done' ? `<div class="answer">${E(j.result.answer)}</div><div class="mut sm" data-s="margin-top:10px">From ${E(j.result.model)} on VM 107, offline. It can be wrong: check commands before running them.</div>` : `<div class="rd">${E((j.result || {}).error || j.status)}</div>`}</div>`;
+  openLayer('#drawer');
+}
+async function chain(steps, label) {
+  for (const [type, params] of steps) {
+    const j = await runJob(type, params, {noUndo: true});
+    if (!j || j.status !== 'done') { toast(`${label} stopped at: ${jobLabel({type, params})}`, 'bad'); return false; }
+  }
+  return true;
+}
+const b64uToU8 = s => new Uint8Array(b64uToBuf(s));
+document.addEventListener('click', async e => {
+  const a = e.target.closest('[data-act]'); if (!a) return;
+  const k = a.dataset.act, d = a.dataset;
+  if (k === 'open-ai') {       // a plain link does nothing inside the iPhone Home Screen app; window.open hands it to Safari
+    const u = (ME.links || {}).ai || 'https://ai.lab.example.com/';
+    if (!/^https:\/\/[a-z0-9.-]+\//.test(u)) return;
+    const w = window.open(u, '_blank'); if (w) { try { w.opener = null; } catch (e) {} } else location.href = u;
+  }
+  if (k === 'hard-reload') location.reload();
+  if (k === 'reload-page') { Object.keys(CACHE).forEach(x => { if (!x.startsWith('_')) delete CACHE[x]; }); await loadMe().catch(() => {}); route(true); }
+  if (k === 'fan-mode') runJob('fan_mode', {mode: d.mode}, {noUndo: true});
+  if (k === 'fan-custom') { const v = await fanBox(); if (v) runJob('fan_custom', v, {noUndo: true}); }
+  if (k === 'host-power') { const c = await hostBox(d.a); if (c) powerCountdown(await runJob('host_power', {action: d.a, confirm: c}), d.a); }
+  if (k === 'explain') explain(d.name, d.text);
+  if (k === 'welcome-dismiss') { await pageAction('/api/v1/welcome/dismiss', {}, 'Hidden until the next start'); await loadMe(); route(true); }
+  if (k === 'welcome-all') {
+    a.disabled = true;
+    const st = welcomeSteps().filter(x => x[1] !== 'ok' && x[4]), steps = [];
+    for (const x of st) {
+      if (x[0] === 'services') steps.push(['mon_up', {}]);
+      if (x[0] === 'watchdog') steps.push(['hc', {action: 'resume'}]);
+      if (x[0] === 'maint') steps.push(['maint', {minutes: 0}]);
+    }
+    const bk = st.some(x => x[0] === 'backup'), sy = st.some(x => x[0] === 'sync');
+    if (bk || sy) steps.push(['catchup', {what: bk && sy ? 'both' : bk ? 'backup' : 'sync'}]);
+    if (await chain(steps, 'Welcome back')) toast('Started everything: the backup and off-site copy carry on in the background', 'ok');
+    a.disabled = false; route(true);
+  }
+  if (k === 'away-all') {
+    const hc = V13().hc || {}, steps = [['maint', {minutes: 10080}]];
+    if (!hc.error && hc.status !== 'paused') steps.push(['hc', {action: 'pause'}]);
+    if (!(await chain(steps, 'Going away'))) return;
+    const c = await hostBox('shutdown'); if (c) powerCountdown(await runJob('host_power', {action: 'shutdown', confirm: c}), 'shutdown');
+  }
+  if (k === 'lockdown-go') runJob('lockdown', {on: true}, {fresh: true, noUndo: true});
+  if (k === 'push-on') {
+    try {
+      const subs = await get('/api/v1/push/subs');
+      const reg = await navigator.serviceWorker.register('/sw.js', {scope: '/'});
+      if ((await Notification.requestPermission()) !== 'granted') return toast('Notifications were not allowed', 'bad');
+      const sub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: b64uToU8(subs.key)});
+      const n = /iPhone/.test(navigator.userAgent) ? 'iPhone' : /iPad/.test(navigator.userAgent) ? 'iPad' : /Mac/.test(navigator.userAgent) ? 'Mac' : /Windows/.test(navigator.userAgent) ? 'Windows PC' : 'This device';
+      await pageAction('/api/v1/push/subscribe', {endpoint: sub.endpoint, name: n}, 'Notifications on');
+      delete CACHE.subs; route(true);
+    } catch (er) { toast(er.message || 'Could not turn on notifications', 'bad'); }
+  }
+  if (k === 'push-off') { await pageAction('/api/v1/push/unsubscribe', {id: d.id}, 'Removed'); delete CACHE.subs; route(true); }
+  if (k === 'push-test') { await pageAction('/api/v1/push/test', {}, 'Test sent: it arrives within a few seconds'); }
+  if (k === 'tok-new') {
+    const n = await nameBox('Name this token', 'e.g. iPhone widget, Siri', 'iPhone widget'); if (!n) return;
+    const scopes = (await confirmBox('Allow this token to start the AI VM and switch maintenance mode, as well as reading the status? (Cancel = status only)')) ? ['status', 'ai', 'maint'] : ['status'];
+    const j = await runJob('ext_token', {action: 'create', name: n, scopes}, {noUndo: true});
+    if (j && j.status === 'done' && j.result && j.result.token) { CACHE._tokNew = j.result.token; route(true); setTimeout(() => { delete CACHE._tokNew; }, 120000); }
+  }
+});
+
 /* ---------------------------------------------------------------- styles under a strict CSP
    style="" attributes are blocked by the policy (good: injected markup can't style itself), so layout
    values travel as data-s and are applied through the CSSOM, which the policy allows. */
@@ -968,7 +1310,7 @@ new MutationObserver(ms => { for (const m of ms) m.addedNodes.forEach(applyStyle
 async function refresh(force) {
   if (!unlockedNow() || (location.hash || '').startsWith('#approve-')) { drawTop(); if (force) route(true); return; }
   await Promise.all([loadState(), loadInv()]);
-  drawTop();
+  LASTREF = now(); drawTop();
   const busy = document.querySelector('.modal.show, .drawer.show') || (document.activeElement && /INPUT|SELECT/.test(document.activeElement.tagName));
   if (force || !busy) route(true); else drawNav((CUR || '').startsWith('machine-') ? 'machines' : CUR);
 }
@@ -978,5 +1320,8 @@ async function refresh(force) {
   setInterval(() => { if (!document.hidden) refresh(false); }, 20000);
   setInterval(drawTop, 15000);
   setInterval(() => { if (!document.hidden) loadMe().catch(() => {}); }, 60000);
+  // 13.0.1: the phone freezes the app in the background; catch up the moment it is opened again
+  const back = () => { if (!document.hidden && now() - LASTREF > 5) loadMe().then(() => refresh(false)).catch(() => {}); };
+  document.addEventListener('visibilitychange', back); window.addEventListener('pageshow', back); window.addEventListener('focus', back);
 })();
 })();

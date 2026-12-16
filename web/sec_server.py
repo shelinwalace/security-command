@@ -6,7 +6,7 @@ It has no power of its own: every change is a job that the host runner checks an
 Run with --demo to use built-in sample data (no Prometheus, Loki or runner needed).
 """
 import base64, hashlib, hmac, ipaddress, json, os, re, secrets, sqlite3, sys, threading, time, urllib.parse, urllib.request
-VERSION = "12.0.2"
+VERSION = "13.0.2"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,7 +49,21 @@ Q = {
     "login_bad_24h": 'sum(increase(authelia_authn{success="false"}[24h])) or vector(0)',
     "login_bad_7d": 'sum(increase(authelia_authn{success="false"}[7d])) or vector(0)',
 }
-STREAK_Q = "min_over_time(strawhats_backup_job_last_success[1d])"
+STREAK_Q = "avg_over_time(strawhats_backup_job_last_success[1d])"   # 13.0.1: a few minutes of 0 after a restart no longer break the streak
+BACKUP_ALERT = re.compile(r"(Backup|Offsite|PBS|Verify|Datastore)", re.I)
+# 13.0: plain-English meaning of the lab's own alert rules (shown on the machine page; the AI can explain more)
+ALERT_INFO = {
+    "STRAWHATSOffsiteTooOld": "The off-site (B2) copy is older than its limit. Run the off-site copy (Backups or Welcome back).",
+    "STRAWHATSBackupTooOld": "The newest backup is older than its limit. Run a backup now.",
+    "ProxmoxGuestStopped": "A VM or container is stopped. Start it, or ignore if you stopped it on purpose.",
+    "ProxmoxGuestHighMemory": "A guest has used over 90% of its memory for 15 minutes.",
+    "SystemdServiceFailed": "A service on a machine failed. Its name is in the alert; check its log.",
+    "LogsStoppedArriving": "Fewer machines than expected sent logs in the last hour: Alloy or a machine stopped.",
+    "OutOfMemoryKill": "The kernel killed a process because memory ran out.",
+    "STRAWHATSNVMeHighTemperature": "The NVMe drives are running hot: check the NVMe fan and the fan mode.",
+    "STRAWHATSZFSPoolDegraded": "The ZFS mirror lost a disk. Act now: the data has no second copy.",
+    "AutheliaDown": "The login service is down: every *.lab page fails until it is back.",
+}
 TREND_Q = {
     "sec_updates_7d": ("sum(strawhats_sec_security_updates)", 168, 3600),
     "drops_24h": ("sum(increase(strawhats_sec_fw_drops_total[1h]))", 24, 3600),
@@ -326,11 +340,22 @@ def build(raw):
     for r in raw["guest_up"] or []:
         up[r["metric"].get("id", "").split("/")[-1]] = float(r["value"][1])
     firing = raw["firing"] or []
-    alerts_by_guest = {}
+    since_of = {}
+    for r_ in raw.get("since") or []:
+        m_ = r_["metric"]; since_of[(m_.get("alertname"), m_.get("instance"), m_.get("name"), m_.get("host"))] = float(r_["value"][1])
+    alerts_by_guest, alert_rows, backup_alerts = {}, {}, []
     for a in firing:
         m = a["metric"]
+        row = {"name": str(m.get("alertname", "?"))[:80], "sev": str(m.get("severity", ""))[:20],
+               "since": since_of.get((m.get("alertname"), m.get("instance"), m.get("name"), m.get("host"))),
+               "summary": ALERT_INFO.get(m.get("alertname"), "")}
+        if BACKUP_ALERT.search(row["name"]):          # 13.0: one backup problem is not a problem on every guest
+            if not any(x["name"] == row["name"] for x in backup_alerts): backup_alerts.append(dict(row, count=1))
+            else: next(x for x in backup_alerts if x["name"] == row["name"])["count"] += 1
+            continue
         key = next((g for g, n in names.items() if n in (m.get("host"), m.get("instance", "").split(":")[0], m.get("name"))), "host")
         alerts_by_guest[key] = alerts_by_guest.get(key, 0) + 1
+        if not any(x["name"] == row["name"] for x in alert_rows.setdefault(key, [])): alert_rows[key].append(row)
 
     def unexpected(g):
         exp = set(CFG["expected_ports"].get(g, []))
@@ -362,7 +387,7 @@ def build(raw):
             if not fwok: st = "bad"; reasons.append("firewall OFF")
             if chk.get(g, 0) != 1: st = "warn" if st == "ok" else st; reasons.append("check failed (agent?)")
             if reviewed and unexpected(g): st = "bad"; reasons.append("new port " + ",".join(map(str, unexpected(g))))
-            if alerts_by_guest.get(g): st = "bad"; reasons.append(f"{alerts_by_guest[g]} alert(s)")
+            if alerts_by_guest.get(g): st = "bad"; reasons.append("alert: " + ", ".join(x["name"] for x in alert_rows.get(g, []))[:120])
             down = [a["name"] for a in apps.get(g, []) if not a["ok"]]
             if down: st = "bad"; reasons.append("app down: " + ", ".join(down))
             if (sec.get(g) or 0) > 0 and st == "ok": st = "warn"; reasons.append(f"{int(sec[g])} security updates")
@@ -374,7 +399,7 @@ def build(raw):
         guests.append({"id": g, "name": mt["name"], "title": title, "sub": sub, "type": mt["type"],
                        "up": running, "fw": fwok, "upd": int(upd.get(g) or 0), "sec": int(sec.get(g) or 0),
                        "ports": sorted(ports.get(g, [])), "unexpected": unexpected(g) if reviewed else sorted(ports.get(g, [])),
-                       "reviewed": reviewed, "alerts": alerts_by_guest.get(g, 0), "state": st, "reasons": reasons,
+                       "reviewed": reviewed, "alerts": alerts_by_guest.get(g, 0), "alert_rows": alert_rows.get(g, []), "state": st, "reasons": reasons,
                        "expected": CFG["expected_ports"].get(g), "pkgs": sorted(pkgs.get(g, [])), "apps": apps.get(g, []), "drops24": int(round(drops24.get(g) or 0)),
                        "ack_key": ack_key, "acked": acked, "ip": CFG.get("ips", {}).get(g, ""),
                        "fix": fixes(g, mt["type"], st, reasons, reviewed, fwok, sec.get(g) or 0, unexpected(g) if reviewed else [])})
@@ -391,7 +416,7 @@ def build(raw):
     backup_ts, offsite_ts = scalar(raw["backup_ts"]), scalar(raw["offsite_ts"])
     streak = 0
     for x in reversed(raw.get("streak") or []):
-        if x >= 1: streak += 1
+        if x >= 0.5: streak += 1
         else: break
     sec_total = sum(int(v or 0) for v in sec.values())
     cert = scalar(raw["cert_days"])
@@ -458,6 +483,7 @@ def build(raw):
                     "verify_bad": scalar(raw["verify_bad"]) == 1, "snapshots": scalar(raw["snapshots"]),
                     "streak": streak},
         "firing": [{"name": a["metric"].get("alertname"), "sev": a["metric"].get("severity", "")} for a in firing],
+        "backup_alerts": backup_alerts, "host_alerts": alert_rows.get("host", []),
         "exporter_age": (now - exp_ts) if exp_ts else None,
         "new_guests": len(new_guests),
         "lan_unknown": [d for d in ((INVENTORY["data"] or {}).get("network") or {}).get("devices", []) if not d.get("known")],
@@ -649,7 +675,7 @@ ALLOWED = {
     # v11
     "unlock":       {},
     "lock":         {},
-    "maint":        {"minutes": (0, 30, 60, 120)},
+    "maint":        {"minutes": (0, 30, 60, 120, 10080)},
     "exposure":     {},
     "ip_lookup":    {"ip": "ip_any"},
     "block_ip":     {"ip": "ip_public"},
@@ -671,11 +697,27 @@ ALLOWED = {
     "compliance_now": {},
     "playbook_set": {"name": ("tripwire", "decoy", "burst"), "auto": (True, False)},
     "playbook":     {"name": ("tripwire", "decoy", "burst"), "action": ("snapshot", "quarantine", "block_ip"), "guest": "guest", "ip": "ip_any"},
+    # v13
+    "fan_mode":     {"mode": ("standard", "full", "optimal", "heavyio")},
+    "fan_custom":   {"pct": "pct", "minutes": "fanmin"},
+    "hw_refresh":   {},
+    "host_power":   {"action": ("shutdown", "reboot", "cancel"), "confirm": "confirm"},
+    "ai_power":     {"action": ("start", "stop")},
+    "ai_auto":      {"on": (True, False)},
+    "ai_explain":   {"name": "alert_name", "text": "alert_text", "start": (True, False)},
+    "catchup":      {"what": ("backup", "sync", "both")},
+    "mon_up":       {},
+    "hc":           {"action": ("pause", "resume")},
+    "ext_token":    {"action": ("create", "revoke"), "name": "label", "scopes": "scopes", "id": "tokid"},
 }
+OPTIONAL = {("host_power", "confirm"), ("ai_explain", "text"), ("ai_explain", "start"),
+            ("ext_token", "name"), ("ext_token", "scopes"), ("ext_token", "id")}
+EXT_SCOPES = ("status", "ai", "maint")
+PUSH_HOSTS = ("web.push.apple.com", "fcm.googleapis.com", "updates.push.services.mozilla.com")
 PKG_RE = re.compile(r"^[a-z0-9][a-z0-9.+:~-]{0,80}$")
 # services that guided fixes may restart (the host runner has the authoritative guest/unit map)
 SERVICES_DEFAULT = ["authelia", "traefik", "vm100-firewall", "cloudflared", "ntfy", "grafana", "loki", "prometheus"]
-DANGEROUS = {"power", "key_remove", "end_sessions"}           # always need a fresh code, even when unlocked
+DANGEROUS = {"power", "key_remove", "end_sessions", "ext_token"}           # always need a fresh code, even when unlocked
 DANGEROUS_SNAP = {"rollback", "delete"}
 
 
@@ -701,7 +743,7 @@ def validate_job(d):
     for k, rule in spec.items():
         v = raw.get(k)
         if v is None:
-            if k in ("pkgs", "name") or (t == "playbook" and k in ("guest", "ip")):
+            if k in ("pkgs", "name") or (t == "playbook" and k in ("guest", "ip")) or (t, k) in OPTIONAL:
                 continue
             raise ValueError(f"missing {k}")
         if rule == "guest_list":
@@ -760,10 +802,31 @@ def validate_job(d):
             if not re.fullmatch(r"[A-Za-z0-9:._/+-]{1,80}", v): raise ValueError("bad item")
         elif rule == "label":
             v = re.sub(r"[^A-Za-z0-9 ._'-]", "", str(v))[:40]
+        elif rule == "pct":
+            if not isinstance(v, int) or isinstance(v, bool) or not 35 <= v <= 100: raise ValueError("fan speed must be 35-100 %")
+        elif rule == "fanmin":
+            if not isinstance(v, int) or isinstance(v, bool) or not 5 <= v <= 1440: raise ValueError("duration must be 5 minutes to 24 hours")
+        elif rule == "confirm":
+            v = str(v)
+            if v != "strawhats": raise ValueError("type strawhats to confirm")
+        elif rule == "alert_name":
+            v = str(v)
+            if not re.fullmatch(r"[A-Za-z0-9_ .:-]{1,80}", v): raise ValueError("bad alert name")
+        elif rule == "alert_text":
+            v = re.sub(r"[^A-Za-z0-9 .,:;%()/'_-]", " ", str(v))[:400]
+        elif rule == "scopes":
+            if not isinstance(v, list) or not v or any(x not in EXT_SCOPES for x in v): raise ValueError("bad permissions")
+            v = sorted(set(v))
+        elif rule == "tokid":
+            v = str(v)
+            if not re.fullmatch(r"[0-9a-f]{8}", v): raise ValueError("bad token id")
         elif isinstance(rule, tuple):
             if v not in rule: raise ValueError(f"bad {k}")
         params[k] = v
     if t == "key_known" and not params.get("name"): raise ValueError("give the key a name")
+    if t == "host_power" and params["action"] != "cancel" and params.get("confirm") != "strawhats": raise ValueError("type strawhats to confirm")
+    if t == "ext_token" and params["action"] == "create" and not params.get("scopes"): raise ValueError("pick at least one permission")
+    if t == "ext_token" and params["action"] == "revoke" and not params.get("id"): raise ValueError("which token?")
     if t == "update" and params.get("scope") == "selected" and not params.get("pkgs"):
         raise ValueError("no packages selected")
     code = d.get("code")
@@ -822,6 +885,7 @@ def notify(summary, desc, severity="warning", cat="actions"):
         if not p.get(cat, True): return
         if time.time() < maint_until(): return
         if severity != "critical" and p.get("quiet") and in_quiet(p): return
+    push_queue(cat, severity)
     if DEMO: return
     now = time.time()
     body = json.dumps([{"labels": {"alertname": "SecurityCommandAction", "severity": severity, "host": "security-command"},
@@ -833,6 +897,31 @@ def notify(summary, desc, severity="warning", cat="actions"):
                                data=body, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
     except Exception:
         pass
+
+
+# 13.0 Web Push. The push itself carries no text (no payload encryption needed); the phone's service worker asks
+# /api/v1/push/latest, which only ever answers with these vague, category-level lines: no hostnames, IPs or names.
+PUSH = {"pending": False, "urgent": False, "latest": []}
+PUSH_TEXT = {"attacks": "Security event", "logins": "Sign-in activity", "tripwires": "A tripwire was touched",
+             "backups": "Backup status changed", "autopatch": "Updates were installed", "changes": "A watched file changed",
+             "devices": "A new device on your network", "health": "A service needs attention", "actions": "An action finished",
+             "morning": "Your morning summary is ready", "weekly": "Your weekly report is ready", "hardware": "Hardware warning",
+             "boot": "STRAWHATS has started again"}
+
+
+def push_queue(cat, severity):
+    PUSH["latest"].insert(0, {"t": time.time(), "title": "Security Command", "body": PUSH_TEXT.get(cat, "Something needs a look") + ": open to see details",
+                              "tag": cat if cat in PUSH_TEXT else "other", "urgent": severity == "critical"})
+    del PUSH["latest"][10:]
+    if kv_get("push_subs", []) if DBC is not None else False:
+        PUSH["pending"] = True; PUSH["urgent"] = PUSH["urgent"] or severity == "critical"
+
+
+def push_ok_endpoint(ep):
+    try: u = urllib.parse.urlparse(str(ep))
+    except ValueError: return False
+    return u.scheme == "https" and u.port in (None, 443) and not u.username and len(str(ep)) < 1200 and \
+        any(u.hostname == h or (u.hostname or "").endswith("." + h) for h in PUSH_HOSTS)
 
 
 def silence(guest, minutes):
@@ -874,7 +963,8 @@ def public_job(j, full=False):
 
 
 def needs_fresh_code(job):
-    return job["type"] in DANGEROUS or (job["type"] == "snapshot" and job["params"].get("action") in DANGEROUS_SNAP)
+    return job["type"] in DANGEROUS or (job["type"] == "snapshot" and job["params"].get("action") in DANGEROUS_SNAP) or \
+        (job["type"] == "host_power" and job["params"].get("action") in ("shutdown", "reboot"))
 
 
 def queue_job(d, sess=None, who=None, src=None):
@@ -1068,7 +1158,7 @@ table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #ddd;
 
 
 # ================================================================== v11: sessions, unlock, background work
-READ_ONLY_JOBS = {"scan_network", "lynis", "health_now", "exposure", "ip_lookup", "lock", "redteam", "compliance_now", "unlock"}
+READ_ONLY_JOBS = {"scan_network", "lynis", "health_now", "exposure", "ip_lookup", "lock", "redteam", "compliance_now", "unlock", "hw_refresh"}
 
 
 def passkeys_registered():
@@ -1083,10 +1173,13 @@ LEVELS = ["CALM", "ELEVATED", "HIGH", "LOCKDOWN"]
 SESS_RATE = {}       # sha256(session id) -> [times of unlock attempts]
 STATIC = {"app.js": "application/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8",
           "favicon.svg": "image/svg+xml", "qr.js": "application/javascript; charset=utf-8", "wall.js": "application/javascript; charset=utf-8",
-          "lab3d.js": "application/javascript; charset=utf-8", "wall.css": "text/css; charset=utf-8"}
+          "lab3d.js": "application/javascript; charset=utf-8", "wall.css": "text/css; charset=utf-8",
+          "icon-180.png": "image/png", "icon-192.png": "image/png", "icon-512.png": "image/png", "icon-mask-512.png": "image/png",
+          "widget.js": "text/plain; charset=utf-8"}
+ROOT_FILES = {"/sw.js": ("sw.js", "application/javascript; charset=utf-8"), "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json")}
 STATIC_DIR = os.path.join(HERE, "static")
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
-       "font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+       "font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 REPORT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 LOG_QUERIES = {     # fixed Loki queries for guided fixes (no user input reaches Loki)
     "authelia": '{host="edge"} |~ "(?i)authelia"',
@@ -1341,7 +1434,7 @@ def wall_data():
     cidx = [x.get("index") for x in comp.values() if isinstance(x, dict) and x.get("index")]
     pw = inv.get("power") or {}
     return {"now": now, "threat": {"level": LEVELS[THREAT["level"]], "reasons": THREAT["reasons"][:3]}, "score": m.get("score"),
-            "guests": guests, "host": {"sec": (m.get("host") or {}).get("sec"), "fw": (m.get("host") or {}).get("fw")},
+            "guests": guests, "host": {"sec": (m.get("host") or {}).get("sec"), "fw": (m.get("host") or {}).get("fw"), "ip": CFG.get("runner_ip", "")},
             "attacks_24h": att, "per_hour": list(reversed(per_h)), "top": red, "home": CFG.get("home", {"lat": 51.51, "lon": -0.13}),
             "layers": {"cloudflare": att, "firewall": (m.get("counters") or {}).get("drops24", 0), "authelia": (m.get("counters") or {}).get("failed_24h", 0),
                        "got_in": len([h for h in HONEY["hits"] if now - h["t"] < 86400])},
@@ -1369,7 +1462,8 @@ def compute_threat():
     reasons, lvl = [], 0
     att_1h = q("SELECT COUNT(*) n FROM attacks WHERE t > ?", (now - 3600,), one=True)["n"]
     bad_login_1h = q("SELECT COUNT(*) n FROM logins WHERE t > ? AND failed=1", (now - 3600,), one=True)["n"]
-    bad_unlock_1h = q("SELECT COUNT(*) n FROM audit WHERE t > ? AND kind='REJECTED' AND msg LIKE 'unlock%'", (now - 3600,), one=True)["n"]
+    # 13.0.1: a passkey answer for a challenge the page no longer knows (page restarted by an update, or it timed out) is not a wrong code
+    bad_unlock_1h = q("SELECT COUNT(*) n FROM audit WHERE t > ? AND kind='REJECTED' AND msg LIKE 'unlock%' AND msg NOT LIKE '%challenge unknown or expired%'", (now - 3600,), one=True)["n"]
     trips = [h for h in HONEY["hits"] if now - h["t"] < 7200]
     decoy = [h for h in (v12.get("decoy") or {}).get("hits", []) if now - decoy_t(h) < 7200]
     new_base = sum(len(b.get("new", [])) for b in (v12.get("baselines") or {}).values())
@@ -1512,6 +1606,50 @@ def morning_check():
 
 
 # ================================================================== HTTP
+ONCE = {}            # job id -> a secret shown once (new widget/Siri token)
+EXT_RATE = {}        # token hash -> recent request times
+NOTICE_SEEN = set()
+
+
+def v13_ingest(v):
+    """Runner news: notices (fan watchdog, catch-up, AI auto-stop) and the once-per-boot report."""
+    for n in v.get("notices") or []:
+        key = (n.get("t"), n.get("msg"))
+        if key in NOTICE_SEEN or not isinstance(n.get("msg"), str): continue
+        NOTICE_SEEN.add(key)
+        lvl = n.get("level") if n.get("level") in ("ok", "info", "warn", "bad") else "info"
+        add_event(lvl, "SYSTEM", n["msg"][:200])
+        cat = "hardware" if "fan" in n["msg"].lower() else "backups" if "catch-up" in n["msg"].lower() else "actions"
+        notify("Security Command", n["msg"][:200], "critical" if lvl == "bad" and cat == "hardware" else "warning", cat)
+    if len(NOTICE_SEEN) > 500: NOTICE_SEEN.clear()
+    b = v.get("boot") or {}
+    if b.get("state") == "checked" and b.get("final") and isinstance(b.get("booted"), int) and kv_get("boot_reported") != b["booted"]:
+        kv_set("boot_reported", b["booted"])
+        bad = (b.get("down") or []) + (b.get("apps_down") or []) + [f"container {c}" for c in b.get("containers_down") or []]
+        add_event("bad" if bad else "ok", "BOOT", "STRAWHATS started again" + (": not up yet: " + ", ".join(bad)[:160] if bad else ": everything is back"))
+        notify("STRAWHATS is back" + (" (needs a look)" if bad else ""), ("Not up yet: " + ", ".join(bad)) if bad else "All machines and services are back.",
+               "warning", "boot")
+
+
+def ext_status():
+    m = STATE["model"] or {}
+    inv = INVENTORY["data"] or {}
+    b = m.get("backups") or {}
+    ai = ((inv.get("v13") or {}).get("ai") or {})
+    return {"score": m.get("score"), "state": {"ALERT": "Needs a look", "ATTENTION": "Attention"}.get(m.get("overall"), "All normal"),
+            "threat": LEVELS[THREAT["level"]].capitalize(), "alerts": len(m.get("firing") or []),
+            "backup_ok": bool(b.get("ok")), "backup_age_h": round((time.time() - b["last_ts"]) / 3600, 1) if b.get("last_ts") else None,
+            "ai": "on" if ai.get("running") else "off", "maintenance": maint_until() > time.time(), "updated": STATE["updated"]}
+
+
+def ext_token_scope(raw, scope):
+    if not isinstance(raw, str) or not re.fullmatch(r"sct_[A-Za-z0-9_-]{43}", raw): return None
+    h = hashlib.sha256(raw.encode()).hexdigest()
+    for t in ((INVENTORY["data"] or {}).get("v13") or {}).get("ext_tokens") or []:
+        if hmac.compare_digest(str(t.get("hash", "")), h) and scope in (t.get("scopes") or []): return h
+    return None
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "security-command"
     sys_version = ""
@@ -1584,6 +1722,26 @@ class H(BaseHTTPRequestHandler):
         if not o: return False
         return urllib.parse.urlparse(o).netloc == (self.headers.get("Host") or "")
 
+    # ---------------------------------------------------------------- 13.0: widget / Siri tokens (/ext/v1/*, no Authelia, LAN + Tailscale only)
+    def ext_auth(self, scope):
+        """Returns the token hash or None (and answers the request). Only from the edge proxy, only from private
+        addresses, rate-limited; actions are verified AGAIN by the runner against its own copy of the token hash."""
+        now = time.time()
+        fails = [t for t in EXT_RATE.get("_fail", []) if now - t < 600]; EXT_RATE["_fail"] = fails
+        if len(fails) >= 20: self.err(429, "too many bad tokens: wait 10 minutes"); return None
+        if not (self.via_edge() or DEMO) or not is_private(self.src()):
+            self.err(403, "home network or Tailscale only"); return None
+        auth = self.headers.get("Authorization", "")
+        raw = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        h = ext_token_scope(raw, scope)
+        if not h:
+            fails.append(now); audit("DENIED", f"widget/Siri token refused for {scope}", None, None, self.src())
+            self.err(401, "token not valid for this"); return None
+        hits = [t for t in EXT_RATE.get(h, []) if now - t < 300]
+        if len(hits) >= 30: self.err(429, "slow down"); return None
+        EXT_RATE[h] = hits + [now]
+        return raw
+
     # ---------------------------------------------------------------- runner side (unchanged protocol + wanted list)
     def is_runner(self):
         tok = runner_token()
@@ -1607,6 +1765,10 @@ class H(BaseHTTPRequestHandler):
                 INVENTORY["data"] = cur
             elif path == "/api/runner/inventory":
                 INVENTORY.update(data=d, time=time.time())
+                v13_ingest(d.get("v13") or {})
+            elif path == "/api/runner/push-gone":
+                ids = {str(x) for x in (d.get("ids") or []) if isinstance(x, str)}
+                kv_set("push_subs", [x for x in kv_get("push_subs", []) if x["id"] not in ids])
             else:
                 j = JOBS.get(str(d.get("id")))
                 if not j: return self.send(404, b"no job", "text/plain")
@@ -1614,6 +1776,8 @@ class H(BaseHTTPRequestHandler):
                 if st not in ("running", "done", "failed", "rejected"): return self.send(400, b"bad status", "text/plain")
                 j.update(status=st, updated=time.time(), log=[str(x)[:500] for x in (d.get("log") or [])][-400:],
                          result=d.get("result") if isinstance(d.get("result"), (dict, type(None))) else None)
+                if j["type"] == "ext_token" and isinstance(j["result"], dict) and j["result"].get("token"):
+                    ONCE[j["id"]] = str(j["result"].pop("token"))[:80]         # shown once to the browser that asked, then gone
                 if st in ("done", "failed", "rejected"):
                     r = j["result"] or {}
                     live = bool(r.get("live"))
@@ -1628,14 +1792,31 @@ class H(BaseHTTPRequestHandler):
                         lvl = "critical" if st == "rejected" else "warning"
                         notify(f"Security Command: {j['type']} {st}", describe(j) + (f" · {r.get('error')}" if r.get('error') else ""), lvl, "actions")
                     if j["type"] not in ("ip_lookup", "unlock", "lock", "passkey_register", "passkey_remove") or st != "done":
-                        add_event({"done": "ok", "failed": "bad", "rejected": "bad"}[st], "ACTION", f"{describe(j)} → {st}")
+                        add_event({"done": "ok", "failed": "bad", "rejected": "bad"}[st], "ACTION", f"{describe(j)} → {st}" + (" (dry run)" if st == "done" and not live else ""))
         self.send(200, b'{"ok":true}', "application/json")
 
     # ---------------------------------------------------------------- browser side
     def do_POST(self):
         path = self.path.split("?")[0]
-        if path in ("/api/runner/inventory", "/api/runner/result"):
+        if path in ("/api/runner/inventory", "/api/runner/result", "/api/runner/push-gone"):
             return self.runner_post(path)
+        if path in ("/ext/v1/ai", "/ext/v1/maint"):
+            scope = path.rsplit("/", 1)[-1]
+            with LOCK:
+                raw = self.ext_auth(scope)
+                if not raw: return
+                try:
+                    d = self.body(200) if int(self.headers.get("Content-Length", "0") or 0) else {}
+                    if not isinstance(d, dict): raise ValueError("bad request")
+                    if scope == "ai":
+                        if d.get("action", "start") != "start": raise ValueError("a widget token can only start the AI VM")
+                        job = queue_job({"type": "ai_power", "params": {"action": "start"}}, None, "widget/Siri", self.src())
+                    else:
+                        job = queue_job({"type": "maint", "params": {"minutes": 60 if d.get("on", True) else 0}}, None, "widget/Siri", self.src())
+                except ValueError as e:
+                    return self.err(400, str(e))
+                job["ext"] = raw                       # the runner checks the token itself; dropped once sent
+                return self.json({"ok": True, "queued": job["type"]})
         sid = self.sid()
         if not sid or not self.same_origin() or not hmac.compare_digest(self.headers.get("X-CSRF", ""), csrf_for(sid)):
             audit("DENIED", f"request without valid session/CSRF to {path[:60]}", None, self.who(), self.src())
@@ -1732,6 +1913,23 @@ class H(BaseHTTPRequestHandler):
                         kv_set("wall_links", links[-10:])
                         audit("SETTING", f"wall link '{name}' created", None, who, src, "unlocked session")
                         return self.json({"ok": True, "token": tok})
+                elif path == "/api/v1/push/subscribe":
+                    ep = str(d.get("endpoint", ""))
+                    if not push_ok_endpoint(ep): return self.err(400, "this browser's push service is not on the allow-list")
+                    subs = [x for x in kv_get("push_subs", []) if x["endpoint"] != ep]
+                    name = re.sub(r"[^A-Za-z0-9 ._'-]", "", str(d.get("name", "")))[:30] or "This device"
+                    subs.append({"id": secrets.token_hex(4), "endpoint": ep, "name": name, "t": time.time()})
+                    kv_set("push_subs", subs[-10:])
+                    audit("SETTING", f"push notifications on for '{name}'", None, who, src, "unlocked session")
+                    return self.json({"ok": True})
+                elif path == "/api/v1/push/unsubscribe":
+                    sid_ = str(d.get("id", ""))
+                    kv_set("push_subs", [x for x in kv_get("push_subs", []) if x["id"] != sid_])
+                elif path == "/api/v1/push/test":
+                    push_queue("actions", "warning")
+                    return self.json({"ok": True})
+                elif path == "/api/v1/welcome/dismiss":
+                    kv_set("welcome_dismissed", int(((INVENTORY["data"] or {}).get("v13") or {}).get("boot", {}).get("booted") or 0))
                 elif path == "/api/v1/safe-ip":
                     ipaddress.ip_address(str(d.get("ip", "")))
                     sf = set(kv_get("safe_ips", [])); sf.add(str(d["ip"])); kv_set("safe_ips", sorted(sf)[-500:])
@@ -1782,6 +1980,14 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 if not wall_ok(self, (qs.get("k") or [""])[0]): return self.err(403, "not allowed")
                 return self.json(wall_data())
+        if path in ROOT_FILES:
+            fn, ct = ROOT_FILES[path]
+            extra = {"Service-Worker-Allowed": "/"} if fn == "sw.js" else None
+            return self.send(200, open(os.path.join(STATIC_DIR, fn), "rb").read(), ct, extra)
+        if path == "/ext/v1/status":
+            with LOCK:
+                if not self.ext_auth("status"): return
+                return self.json(ext_status())
         if path == "/api/health":
             with LOCK:
                 ok = STATE["model"] is not None and STATE["error"] is None
@@ -1797,14 +2003,18 @@ class H(BaseHTTPRequestHandler):
                         if now - j["created"] > 600:
                             j.update(status="rejected", result={"error": "expired: runner did not pick it up in 10 min"}); continue
                         out.append({"id": j["id"], "type": j["type"], "params": j["params"], "dry": j["dry"],
-                                    "code": j.get("code"), "passkey": j.get("passkey"), "session": j.get("session")})
+                                    "code": j.get("code"), "passkey": j.get("passkey"), "session": j.get("session"), "ext": j.get("ext")})
                         j["status"], j["updated"] = "sent", now
-                        j.pop("code", None); j.pop("passkey", None)          # proofs never stay on the page
+                        j.pop("code", None); j.pop("passkey", None); j.pop("ext", None)          # proofs never stay on the page
                         if len(out) >= 1: break      # one at a time
                 wanted = wanted_geo()
                 ch = [c for c in (qs.get("ch") or [""])[0].split(",") if re.fullmatch(r"[A-Za-z0-9_-]{43}", c)][:10]
                 if ch: CHALLENGES.update(list=ch, t=time.time(), used=set(x for x in CHALLENGES["used"] if x in ch))
-            return self.json({"jobs": out, "geo": wanted, "maint_until": maint_until()})
+                push = None
+                if PUSH["pending"]:
+                    push = {"send": True, "urgent": PUSH["urgent"], "subs": [{"id": x["id"], "endpoint": x["endpoint"]} for x in kv_get("push_subs", [])]}
+                    PUSH.update(pending=False, urgent=False)
+            return self.json({"jobs": out, "geo": wanted, "maint_until": maint_until(), "push": push})
         # ---- everything else needs a browser session (cookie set by the app page)
         sid = self.sid()
         if not sid:
@@ -1827,6 +2037,8 @@ class H(BaseHTTPRequestHandler):
                     st_ = a["state"] if time.time() - a["t"] < 120 or a["state"] != "pending" else "expired"
                     return self.json({"state": st_})
                 return self.json({"ip": a["ip"], "ua": a["ua"], "t": a["t"], "state": a["state"], "expired": time.time() - a["t"] > 120})
+            if path == "/api/v1/push/latest":           # for the phone's service worker: vague text only, works while locked
+                return self.json({"rows": PUSH["latest"][:3]})
             own_job = path.startswith("/api/v1/jobs/") and (JOBS.get(path.rsplit("/", 1)[-1]) or {}).get("session") == sh
             if path not in ("/api/v1/me",) and not own_job and not unlocked(sh):
                 return self.err(401, "locked")            # locked: no data at all, except the result of this browser's own unlock
@@ -1856,7 +2068,8 @@ class H(BaseHTTPRequestHandler):
                                                              "tailscale": "https://login.tailscale.com/admin/machines", "wiki": "https://wiki.lab.example.com"}),
                                   "backup_time": CFG.get("backup_time", "01:30"), "home": CFG.get("home", {"lat": 51.51, "lon": -0.13}),
                                   "threat": {"level": THREAT["level"], "name": LEVELS[THREAT["level"]], "reasons": THREAT["reasons"]},
-                                  "passkeys": len(v12.get("passkeys", [])), "lockdown": bool(v12.get("lockdown"))})
+                                  "passkeys": len(v12.get("passkeys", [])), "lockdown": bool(v12.get("lockdown")),
+                                  "welcome_dismissed": kv_get("welcome_dismissed", 0)})
             if path == "/api/state":
                 return self.json({"model": STATE["model"], "error": STATE["error"],
                                   "age": time.time() - STATE["updated"] if STATE["updated"] else None,
@@ -1866,7 +2079,15 @@ class H(BaseHTTPRequestHandler):
                                   "jobs": [public_job(j) for j in sorted(JOBS.values(), key=lambda j: -j["created"])[:60]]})
             if path.startswith("/api/v1/jobs/"):
                 j = JOBS.get(path.rsplit("/", 1)[-1])
-                return self.json(public_job(j, True)) if j else self.err(404, "no job")
+                if not j: return self.err(404, "no job")
+                out = public_job(j, True)
+                if j["id"] in ONCE and j.get("session") == sh:
+                    out = dict(out, result=dict(out.get("result") or {}, token=ONCE.pop(j["id"])))
+                return self.json(out)
+            if path == "/api/v1/push/subs":
+                return self.json({"rows": [{"id": x["id"], "name": x["name"], "t": x["t"],
+                                            "service": urllib.parse.urlparse(x["endpoint"]).hostname} for x in kv_get("push_subs", [])],
+                                  "key": ((INVENTORY["data"] or {}).get("v13") or {}).get("push_key")})
             if path == "/api/v1/audit":
                 before = float((qs.get("before") or [time.time() + 1])[0])
                 rows = q("SELECT t, kind, msg, job, who, src, approval FROM audit WHERE t < ? ORDER BY t DESC LIMIT 100", (before,))
