@@ -6,7 +6,7 @@ It has no power of its own: every change is a job that the host runner checks an
 Run with --demo to use built-in sample data (no Prometheus, Loki or runner needed).
 """
 import base64, hashlib, hmac, ipaddress, json, os, re, secrets, sqlite3, sys, threading, time, urllib.parse, urllib.request
-VERSION = "13.0.2"
+VERSION = "13.0.3"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -414,6 +414,18 @@ def build(raw):
 
     backup_ok = scalar(raw["backup_ok"]) == 1
     backup_ts, offsite_ts = scalar(raw["backup_ts"]), scalar(raw["offsite_ts"])
+    # 13.0.3: "last backup" = the OLDEST of each guest's newest backup. The metric is the newest backup of anything,
+    # and the host's own config backup runs right after every boot, which made old guest backups look fresh.
+    try:
+        nob = set(str(x) for x in ((inv.get("policy") or {}).get("no_backup") or []))
+        per = []
+        for gid, gi in (inv.get("guests") or {}).items():
+            if str(gid) in nob or not isinstance(gi, dict): continue
+            bks = gi.get("backups") or []
+            per.append(max((float(b.get("time") or 0) for b in bks if isinstance(b, dict)), default=0.0))
+        if per: backup_ts = min(per) or None
+    except Exception:
+        pass
     streak = 0
     for x in reversed(raw.get("streak") or []):
         if x >= 0.5: streak += 1
@@ -1237,7 +1249,7 @@ def on_job_finished(j, st, r):
         UNLOCK.pop(j["session"], None)
     elif t == "maint" and r.get("approved"):
         mins = int(p.get("minutes", 0))
-        kv_set("maint_until", time.time() + mins * 60 if mins else 0)
+        kv_set("maint_until", time.time() + mins * 60 if mins else 0); kv_set("maint_auto", 0)
         if mins: silence("all", mins)
         add_event("info", "MAINT", f"maintenance mode {'on for ' + str(mins) + ' min' if mins else 'off'}")
     elif t == "ip_lookup" and isinstance(r.get("info"), dict):
@@ -1613,6 +1625,18 @@ NOTICE_SEEN = set()
 
 def v13_ingest(v):
     """Runner news: notices (fan watchdog, catch-up, AI auto-stop) and the once-per-boot report."""
+    # 13.0.3: maintenance mode on while a catch-up runs (backups are being made on purpose; no alert noise),
+    # and off again when it ends. Maintenance you set yourself is left exactly as it is.
+    cu = v.get("catchup") or {}
+    auto = kv_get("maint_auto", 0)
+    if cu.get("state") == "running" and not auto and maint_until() < time.time():
+        kv_set("maint_until", time.time() + 4 * 3600); kv_set("maint_auto", time.time())
+        silence("all", 120)
+        add_event("info", "MAINT", "maintenance mode on while the catch-up runs")
+    elif cu.get("state") != "running" and auto:
+        if maint_until() <= kv_get("maint_auto", 0) + 4 * 3600 + 5: kv_set("maint_until", 0)    # still ours: switch it off
+        kv_set("maint_auto", 0)
+        add_event("info", "MAINT", "maintenance mode off: catch-up finished")
     for n in v.get("notices") or []:
         key = (n.get("t"), n.get("msg"))
         if key in NOTICE_SEEN or not isinstance(n.get("msg"), str): continue
@@ -1781,7 +1805,7 @@ class H(BaseHTTPRequestHandler):
                 if st in ("done", "failed", "rejected"):
                     r = j["result"] or {}
                     live = bool(r.get("live"))
-                    audit(st.upper(), describe(j) + (f" · {r.get('error')}" if r.get("error") else ""), j["id"],
+                    audit(st.upper(), describe(j) + (" (dry run)" if st == "done" and r.get("live") is False and j["type"] not in ("unlock", "lock") else "") + (f" · {r.get('error')}" if r.get("error") else ""), j["id"],
                           j.get("who"), j.get("src"), r.get("approval"))
                     if j["type"] == "silence" and st == "done" and r.get("approved"):
                         ok = silence(j["params"]["guest"], j["params"]["minutes"])
@@ -1792,7 +1816,7 @@ class H(BaseHTTPRequestHandler):
                         lvl = "critical" if st == "rejected" else "warning"
                         notify(f"Security Command: {j['type']} {st}", describe(j) + (f" · {r.get('error')}" if r.get('error') else ""), lvl, "actions")
                     if j["type"] not in ("ip_lookup", "unlock", "lock", "passkey_register", "passkey_remove") or st != "done":
-                        add_event({"done": "ok", "failed": "bad", "rejected": "bad"}[st], "ACTION", f"{describe(j)} → {st}" + (" (dry run)" if st == "done" and not live else ""))
+                        add_event({"done": "ok", "failed": "bad", "rejected": "bad"}[st], "ACTION", f"{describe(j)} → {st}" + (" (dry run)" if st == "done" and r.get("live") is False else ""))
         self.send(200, b'{"ok":true}', "application/json")
 
     # ---------------------------------------------------------------- browser side
@@ -1999,6 +2023,12 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 now, out = time.time(), []
                 for j in sorted(JOBS.values(), key=lambda j: j["created"]):
+                    # 13.0.3: a job the runner stopped reporting on (runner restarted mid-job) doesn't stay "running" forever
+                    if j["status"] == "running" and now - j.get("updated", now) > 900:
+                        j.update(status="failed", updated=now, result={"error": "no news from the runner for 15 minutes (restarted?): check the job's work by hand"})
+                        audit("FAILED", describe(j) + " · no news from the runner for 15 minutes", j["id"])
+                        add_event("bad", "ACTION", f"{describe(j)} → failed (runner stopped reporting)")
+                        continue
                     if j["status"] == "queued":
                         if now - j["created"] > 600:
                             j.update(status="rejected", result={"error": "expired: runner did not pick it up in 10 min"}); continue

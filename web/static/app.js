@@ -147,7 +147,7 @@ PG.overview = async () => {
    <button class="k" data-go="report"><div class="l">Security score</div><div class="v">${M.score}<small> /100</small></div><div class="s">${M.checklist.filter(c => !c.ok).length} checks open</div></button>
    <button class="k" data-go="defence"><div class="l">Attacks stopped · 24h</div><div class="v">${att.total}</div><div class="s ${((M.tripwires || {}).hits || []).filter(h => M.now - h.t < 86400).length ? 'rd' : 'ok'}">${((M.tripwires || {}).hits || []).filter(h => M.now - h.t < 86400).length ? 'tripwire touched' : 'nothing got in'}</div></button>
    <button class="k" data-go="machines"><div class="l">Machines</div><div class="v">${up_}<small> /${total} up</small></div><div class="s">${M.guests.filter(g => g.sec && g.up).length} need patches</div></button>
-   <button class="k" data-go="backups"><div class="l">Last backup</div><div class="v">${b.last_ts ? E(ago(b.last_ts).replace(' ago', '')) : '—'}<small> ago</small></div><div class="s ${b.ok ? 'ok' : 'rd'}">${b.ok ? b.streak + '-night streak' : 'FAILED'}</div></button>
+   <button class="k" data-go="backups"><div class="l">Oldest guest backup</div><div class="v">${(() => { const o = oldestGuestBackup(), t = o ? o.t : b.last_ts; return t ? E(ago(t).replace(' ago', '')) : '—'; })()}<small> ago</small></div><div class="s ${b.ok ? 'ok' : 'rd'}">${b.ok ? b.streak + '-night streak' : 'FAILED'}</div></button>
    <button class="k" data-go="exposure"><div class="l">Open to the internet</div><div class="v">${exp.ports ? exp.ports.length : '—'}<small> ports</small></div><div class="s ${exp.ports && !exp.ports.length ? 'ok' : exp.ports ? 'rd' : ''}">${exp.time ? 'checked ' + E(ago(exp.time)) : 'not checked yet'}</div></button>
   </div>
   <div class="grid g2"><div>
@@ -307,7 +307,7 @@ PG.backups = async () => {
   const opts = M.guests.filter(g => !nob.includes(g.id) && g.up).map(g => `<option value="${E(g.id)}">${E(g.title)}</option>`).join('');
   return `${head('Backups', '3-2-1: PBS on site, encrypted copy in Backblaze B2, verified nightly')}
   <div class="grid g5" data-s="margin-bottom:14px">
-   <div class="k"><div class="l">PBS nightly</div><div class="v ${b.ok ? 'ok' : 'rd'}" data-s="font-size:20px">${b.ok ? 'OK' : 'FAILED'}</div><div class="s">${E(ago(b.last_ts))}</div></div>
+   <div class="k"><div class="l">PBS nightly</div><div class="v ${b.ok ? 'ok' : 'rd'}" data-s="font-size:20px">${b.ok ? 'OK' : 'FAILED'}</div><div class="s">${(() => { const o = oldestGuestBackup(); return o ? 'oldest guest ' + E(ago(o.t)) : E(ago(b.last_ts)); })()}</div></div>
    <div class="k"><div class="l">Backblaze B2 · encrypted</div><div class="v ${M.checklist[4] && M.checklist[4].ok ? 'ok' : 'am'}" data-s="font-size:20px">${M.checklist[4] && M.checklist[4].ok ? 'OK' : 'OLD'}</div><div class="s">${E(ago(b.offsite_ts))}</div></div>
    <div class="k"><div class="l">Verify</div><div class="v ${b.verify_bad ? 'rd' : ''}">${b.verify_bad ? 'FAILED' : E(b.snapshots ?? '—')}</div><div class="s">${b.verify_bad ? '' : 'snapshots verified OK'}</div></div>
    <div class="k"><div class="l">Streak</div><div class="v">${E(b.streak)}<small> nights</small></div></div></div>
@@ -998,6 +998,19 @@ Object.assign(TITLE, {hardware: 'Hardware', welcome: 'Welcome back', away: 'Goin
 const SECOF = {}; SECTIONS.forEach(s => s[3].forEach(p => { SECOF[p] = s[0]; })); SECOF.machine = 'machines'; SECOF.more = 'more'; SECOF.lockdown = 'security';
 const TABS = [['overview', 'Overview', 'home'], ['machines', 'Guests', 'srv'], ['backups', 'Backups', 'db'], ['threat', 'Security', 'sh'], ['more', 'More', 'more']];
 const V13 = () => (INV && INV.v13) || {};
+// 13.0.3: "backed up" means every guest has a recent backup. The newest backup of anything (e.g. the host's
+// own config backup that runs right after boot) said nothing about the guests.
+function oldestGuestBackup() {
+  const ig = (INV && INV.guests) || {}, nob = ((INV && INV.policy) || {}).no_backup || [];
+  let worst = null;
+  for (const g of (M && M.guests) || []) {
+    if (nob.includes(g.id)) continue;
+    const bk = (ig[g.id] || {}).backups || [], l = bk[bk.length - 1];
+    const t = l ? l.time : 0;
+    if (!worst || t < worst.t) worst = {t, id: g.id, title: g.title};
+  }
+  return worst;
+}
 const FANLBL = {standard: 'Standard', optimal: 'Optimal', heavyio: 'Heavy IO', full: 'Full'};
 const afterHead = (h, extra) => { const i = h.indexOf('<div class="sp">'); const j = i < 0 ? -1 : h.indexOf('</div></div>', i); return j < 0 ? extra + h : h.slice(0, j + 12) + extra + h.slice(j + 12); };
 const tabStrip = page => { const s = SECTIONS.find(x => x[3].includes(page)); if (!s || s[3].length < 2) return '';
@@ -1119,12 +1132,13 @@ function welcomeSteps() {
   const v = V13(), mon = v.mon || {}, hc = v.hc || {}, b = M.backups || {}, c = v.catchup || {};
   const cont = mon.containers || {}, down = Object.keys(cont).filter(k => cont[k] !== 'running');
   const apps = ((INV.health || {}).checks || []).filter(x => !x.ok).map(x => x.name);
-  const age = b.last_ts ? now() - b.last_ts : 1e9, oage = b.offsite_ts ? now() - b.offsite_ts : 1e9;
+  const og = oldestGuestBackup(), lastT = og ? og.t : b.last_ts, age = lastT ? now() - lastT : 1e9;
+  const oage = b.offsite_ts ? Math.max(now() - b.offsite_ts, age) : 1e9;     // the off-site copy can't be newer than the guests' backups
   const s = [];
   s.push(['services', down.length || apps.length || mon.error ? 'am' : 'ok', 'Services', mon.error ? mon.error : down.length ? `${down.join(', ')} not running` : apps.length ? `${apps.join(', ')} not answering` : `all ${Object.keys(cont).length} monitoring containers and ${((INV.health || {}).checks || []).length} apps up`, down.length ? jb('Start them', 'mon_up', {}, 's') : '']);
   s.push(['watchdog', hc.error ? '' : hc.status === 'paused' ? 'am' : hc.status === 'up' ? 'ok' : 'am', 'Outside watchdog', hc.error ? 'healthchecks.io not connected (see the guide)' : hc.status === 'paused' ? 'paused at healthchecks.io' : 'status: ' + (hc.status || '?'), !hc.error && hc.status === 'paused' ? jb('Resume', 'hc', {action: 'resume'}, 's') : '']);
-  s.push(['backup', age < 26 * 3600 ? 'ok' : 'am', 'Back up all guests', b.last_ts ? 'last backup ' + ago(b.last_ts) : 'no backup seen', c.state === 'running' ? '<span class="mut sm">running…</span>' : age < 26 * 3600 ? '' : jb('Back up', 'catchup', {what: 'backup'}, 's')]);
-  s.push(['sync', oage < 30 * 3600 ? 'ok' : 'am', 'Copy to the off-site store', b.offsite_ts ? 'off-site copy ' + ago(b.offsite_ts) : 'no off-site copy seen', c.state === 'running' ? '' : oage < 30 * 3600 ? '' : jb('Copy', 'catchup', {what: 'sync'}, 's')]);
+  s.push(['backup', age < 26 * 3600 ? 'ok' : 'am', 'Back up all guests', lastT ? (og ? `oldest guest backup ${ago(lastT)} (${og.title})` : 'last backup ' + ago(lastT)) : 'no backup seen', c.state === 'running' ? '<span class="mut sm">running…</span>' : age < 26 * 3600 ? '' : jb('Back up', 'catchup', {what: 'backup'}, 's')]);
+  s.push(['sync', oage < 30 * 3600 ? 'ok' : 'am', 'Copy to the off-site store', b.offsite_ts ? (age > 26 * 3600 ? 'back up first, then copy' : 'off-site copy ' + ago(b.offsite_ts)) : 'no off-site copy seen', c.state === 'running' ? '' : oage < 30 * 3600 ? '' : jb('Copy', 'catchup', {what: 'sync'}, 's')]);
   s.push(['maint', ME.maint_until > now() ? 'am' : 'ok', 'Maintenance mode', ME.maint_until > now() ? 'still on: alerts are muted' : 'off: alerts reach you', ME.maint_until > now() ? jb('Turn off', 'maint', {minutes: 0}, 's') : '']);
   return s;
 }
@@ -1136,10 +1150,10 @@ PG.welcome = async () => {
   ${boot.booted ? '<button class="btn" data-act="welcome-dismiss">Hide the reminder</button>' : ''}</div>`;
 };
 PG.away = async () => {
-  const hc = V13().hc || {}, b = M.backups || {}, age = b.last_ts ? now() - b.last_ts : 1e9, mo = ME.maint_until > now() + 86400;
+  const hc = V13().hc || {}, b = M.backups || {}, og = oldestGuestBackup(), lastT = og ? og.t : b.last_ts, age = lastT ? now() - lastT : 1e9, mo = ME.maint_until > now() + 86400;
   return `${head('Going away', 'Switch STRAWHATS off cleanly so nothing makes a fuss while it is off')}
   <section class="card"><div class="cb"><ol class="steps">
-   ${stepRow(1, age < 12 * 3600 ? 'ok' : 'am', 'Fresh backup', b.last_ts ? 'last backup ' + ago(b.last_ts) : 'none seen', jb(age < 12 * 3600 ? 'Again' : 'Back up', 'catchup', {what: 'both'}, 's'))}
+   ${stepRow(1, age < 12 * 3600 ? 'ok' : 'am', 'Fresh backup', lastT ? 'oldest guest backup ' + ago(lastT) : 'none seen', jb(age < 12 * 3600 ? 'Again' : 'Back up', 'catchup', {what: 'both'}, 's'))}
    ${stepRow(2, mo ? 'ok' : '', 'Maintenance mode', mo ? 'on until you are back' : 'mutes alerts until you are back (up to 7 days)', mo ? '' : jb('Turn on', 'maint', {minutes: 10080}, 's'))}
    ${stepRow(3, hc.status === 'paused' ? 'ok' : '', 'Outside watchdog', hc.error ? 'healthchecks.io not connected' : hc.status === 'paused' ? 'paused' : 'pause healthchecks.io', !hc.error && hc.status !== 'paused' ? jb('Pause', 'hc', {action: 'pause'}, 's') : '')}
    ${stepRow(4, 'rd', 'Shut down the host', 'opens the confirm sheet', v13HostBtn('shutdown', 'Shut down…', 's d'))}

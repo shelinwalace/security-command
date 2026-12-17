@@ -10,8 +10,8 @@ New in 13: 12 sections with tabs, an installable phone app (Home Screen, OLED bl
 
 ```bash
 # Proxmox host, as root, in the folder where you copied the release
-sha256sum -c security-command-13.0.2.tar.gz.sha256
-tar -xzf security-command-13.0.2.tar.gz && cd security-command-13.0.2
+sha256sum -c security-command-13.0.3.tar.gz.sha256
+tar -xzf security-command-13.0.3.tar.gz && cd security-command-13.0.3
 ./install.sh --check     # checks only, changes nothing
 ./install.sh             # backs up, installs, health-checks, rolls itself back if the check fails
 ```

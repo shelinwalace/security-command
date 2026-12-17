@@ -8,28 +8,28 @@ Every block says the machine it runs on. Part 1 is the update itself. Parts 2–
 
 **Mac (Terminal, in the folder where you downloaded the two files):**
 ```bash
-scp security-command-13.0.2.tar.gz security-command-13.0.2.tar.gz.sha256 root@192.168.1.100:/root/
+scp security-command-13.0.3.tar.gz security-command-13.0.3.tar.gz.sha256 root@192.168.1.100:/root/
 ```
 
 **Proxmox host (SSH as root):**
 ```bash
-cd /root && strawhats-sc update security-command-13.0.2.tar.gz
+cd /root && strawhats-sc update security-command-13.0.3.tar.gz
 ```
-It checks the checksum, backs up 12.0.2, installs the page on VM 100 and the runner on the host, and checks both come up as 13.0.2. If a step fails it puts 12.0.2 back by itself.
+It checks the checksum, backs up 12.0.2, installs the page on VM 100 and the runner on the host, and checks both come up as 13.0.3. If a step fails it puts 12.0.2 back by itself.
 
 Expected at the end:
 ```
-✓ page 13.0.2 is up
+✓ page 13.0.3 is up
 ✓ all 16 page files served
-✓ runner 13.0.2 active (your modes unchanged; playbooks start in Ask first)
-Security Command 13.0.2 is installed.
+✓ runner 13.0.3 active (your modes unchanged; playbooks start in Ask first)
+Security Command 13.0.3 is installed.
 ```
 
 **Proxmox host: check (separate paste):**
 ```bash
 strawhats-sc status
 ```
-Expected: `installed : 13.0.2`, `runner : active · 13.0.2`, `page : {"ok":true,"version":"13.0.2"}`.
+Expected: `installed : 13.0.3`, `runner : active · 13.0.3`, `page : {"ok":true,"version":"13.0.3"}`.
 
 If anything looks wrong: `strawhats-sc rollback` puts 12.0.2 back (history is kept).
 

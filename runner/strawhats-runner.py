@@ -12,7 +12,7 @@ Modes per module live in /etc/strawhats-runner/config.json: off | dry | live.
 """
 import base64, hashlib, hmac, json, os, re, secrets, shutil, struct, subprocess, sys, threading, time
 import calendar, glob, ipaddress, socket, ssl, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
-VERSION = "13.0.2"
+VERSION = "13.0.3"
 
 ETC = os.environ.get("RUNNER_ETC", "/etc/strawhats-runner")
 CONF_FILE = os.path.join(ETC, "config.json")
@@ -224,6 +224,48 @@ def run(args, log=None, timeout=3600, check=True):
     if check and p.returncode != 0:
         raise RuntimeError(f"{args[0]} exited {p.returncode}")
     return p.stdout or ""
+
+
+def host_job(args, log=None, timeout=7200, name="task"):
+    """13.0.3: run a Proxmox backup or restore command as its own systemd job, outside the runner's lockdown.
+    The runner has PrivateTmp and UMask 0077: vzdump started from inside it wrote its working files where QEMU
+    and unprivileged containers could not read them, so every backup failed. A transient unit gets the normal
+    environment (shared /var/tmp, umask 0022), exactly like Proxmox's own scheduled backup job.
+    Returns the output; raises with the guests that failed, if any."""
+    if not re.fullmatch(r"[a-z-]{1,20}", name): name = "task"
+    unit = f"sc-{name}-{int(time.time())}"
+    full = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", f"--unit={unit}",
+            "--property=TimeoutStopSec=60", "--"] + list(args)
+    if log: log("$ " + " ".join(args) + f"   (as systemd unit {unit})")
+    if FAKE:
+        out = fake(list(args))
+        if log and out.strip(): log(out)
+        return out
+    # stream the output: the job log shows vzdump's progress live, and the page keeps hearing from us
+    p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL)
+    lines = []
+
+    def reader():
+        for l in p.stdout:
+            lines.append(l.rstrip("\n"))
+            if log: log(l.rstrip("\n")[:400])
+    rt = threading.Thread(target=reader, daemon=True); rt.start()
+    start, beat = time.time(), time.time()
+    while p.poll() is None:
+        time.sleep(2)
+        if time.time() - start > timeout:
+            subprocess.run(["systemctl", "stop", unit], capture_output=True, timeout=60)
+            raise RuntimeError(f"{args[0]} took longer than {timeout // 60} min and was stopped")
+        if log and time.time() - beat > 60: log.flush("running"); beat = time.time()
+    rt.join(10)
+    out = "\n".join(lines)
+    if p.returncode != 0:
+        bad = sorted(set(re.findall(r"ERROR: Backup of VM (\d+) failed", out)))
+        why = re.findall(r"ERROR: Backup of VM \d+ failed - (.{0,160})", out)
+        if bad: raise RuntimeError(f"backup failed for {', '.join(bad)}: {why[0] if why else 'see the log'}")
+        tail = [l for l in out.strip().splitlines() if l.strip()][-1:] or [""]
+        raise RuntimeError(f"{args[0]} exited {p.returncode}: {tail[0][:200]}")
+    return out
 
 
 def guests():
@@ -2279,7 +2321,11 @@ def catchup_worker(what, log_lines):
         if what in ("backup", "both"):
             c.update(step="backup", detail="backing up every guest the nightly job covers")
             say("backup: " + " ".join(vzdump_args()))
-            if not FAKE: run(vzdump_args(), None, 4 * 3600)
+            class _Progress:                         # pass vzdump's per-guest lines on to the catch-up log
+                def __call__(self, l):
+                    if re.search(r"Starting Backup of|Finished Backup of|ERROR:|Backup job finished", l): say(l.strip()[:200])
+                def flush(self, *a): pass
+            if not FAKE: host_job(vzdump_args(), _Progress(), 4 * 3600, "catchup")
             unit = CONF.get("host_backup_unit") or ""
             if re.fullmatch(r"[A-Za-z0-9@._-]{1,80}\.service", unit) and not FAKE and \
                     run(["systemctl", "cat", unit], None, 20, check=False).strip():
@@ -2324,6 +2370,7 @@ def catchup_worker(what, log_lines):
         c.update(state="failed", detail=_clean_err(e)[:200], ended=time.time())
         V13.setdefault("notices", []).append({"t": time.time(), "level": "bad", "msg": "Catch-up failed: " + _clean_err(e)[:160]})
         say("FAILED: " + _clean_err(e)[:200])
+        raise
     finally:
         INV_NOW.set()
 
@@ -2333,20 +2380,38 @@ def job_catchup(p, log, live):
     if what not in ("backup", "sync", "both"): raise RuntimeError("bad catch-up step")
     if V13["catchup"].get("state") == "running": raise RuntimeError("a catch-up is already running")
     if what in ("backup", "both") and backup_running(): raise RuntimeError("a backup is already running")
-    log(f"catch-up: {what}" + ("" if live else " (DRY RUN)") + " · runs in the background, progress shows on the page")
-    if live:
-        lines = []
-        V13["catchup"] = {"state": "running", "what": what, "started": time.time(), "log": lines}
-        threading.Thread(target=catchup_worker, args=(what, lines), daemon=True).start()
+    log(f"catch-up: {what}" + ("" if live else " (DRY RUN)"))
+    if not live: return {"what": what}
+    lines = []
+    V13["catchup"] = {"state": "running", "what": what, "started": time.time(), "log": lines}
 
-        def keep_page_posted():        # 13.0.1: show progress on the page within seconds, not at the next 5-minute sweep
-            while True:
-                time.sleep(20)
-                try: quick_push()
-                except Exception: pass
-                if V13["catchup"].get("state") != "running": break
-        threading.Thread(target=keep_page_posted, daemon=True).start()
-    return {"started": live, "what": what}
+    def keep_page_posted():        # show progress on the page within seconds, not at the next 5-minute sweep
+        while True:
+            time.sleep(20)
+            try: quick_push()
+            except Exception: pass
+            if V13["catchup"].get("state") != "running": break
+    threading.Thread(target=keep_page_posted, daemon=True).start()
+    quick_push()
+    # 13.0.3: the job itself stays "running" until the whole chain is finished and ends as done or failed,
+    # so Activity tells the truth (it used to say "done" as soon as the work had been handed over)
+    seen = 0
+
+    def mirror():                  # copy the worker's progress lines into the job log
+        nonlocal seen
+        while seen < len(lines): log(lines[seen][9:]); seen += 1
+    box = {}
+    def run_it():
+        try: catchup_worker(what, lines)
+        except Exception as e: box["err"] = e
+    t = threading.Thread(target=run_it, daemon=True); t.start()
+    beat = time.time()
+    while t.is_alive():
+        t.join(5); mirror()
+        if time.time() - beat > 60: log.flush("running"); beat = time.time()     # heartbeat: the page knows it's still alive
+    mirror()
+    if "err" in box: raise box["err"]
+    return {"what": what, "finished": True}
 
 
 # ---- boot report (Welcome back) and notices
@@ -2734,7 +2799,7 @@ def job_backup(p, g, log, live):
     if gid in CONF["no_backup"]: raise RuntimeError(f"guest {gid} is not backed up (by design)")
     args = ["vzdump", gid, "--storage", CONF["backup_storage"], "--mode", "snapshot", "--notes-template", "security command {{guestname}}"]
     log("back up now to " + CONF["backup_storage"])
-    if live: run(args, log, timeout=7200)
+    if live: host_job(args, log, 7200, "backup")
     return {"dry": not live}
 
 
@@ -2755,7 +2820,7 @@ def job_drill(p, g, log, live):
     t0 = time.time()
     try:
         if g["type"] == "lxc":
-            run(["pct", "restore", nid, vol, "--storage", CONF["restore_storage"], "--unique", "1", "--start", "0"], log, timeout=7200)
+            host_job(["pct", "restore", nid, vol, "--storage", CONF["restore_storage"], "--unique", "1", "--start", "0"], log, 7200, "restore")
             cfg = run(["pct", "config", nid])
             for k in re.findall(r"^(net\d+):", cfg, re.M): run(["pct", "set", nid, "--delete", k], log)
             run(["pct", "set", nid, "--onboot", "0"], log)
@@ -2765,7 +2830,7 @@ def job_drill(p, g, log, live):
                 time.sleep(5)
                 if FAKE or subprocess.run(["pct", "exec", nid, "--", "true"], capture_output=True).returncode == 0: ok = True; break
         else:
-            run(["qmrestore", vol, nid, "--storage", CONF["restore_storage"], "--unique", "1", "--start", "0"], log, timeout=7200)
+            host_job(["qmrestore", vol, nid, "--storage", CONF["restore_storage"], "--unique", "1", "--start", "0"], log, 7200, "restore")
             cfg = run(["qm", "config", nid])
             for k, v in re.findall(r"^(net\d+): (.*)$", cfg, re.M):
                 run(["qm", "set", nid, f"--{k}", v + ",link_down=1"], log)
@@ -2990,8 +3055,15 @@ def execute(job):
                     log(f"FAILED: {e_}"); log.flush("failed", {"error": _clean_err(e_)[:300], "live": live, "approval": how})
             threading.Thread(target=_bg, daemon=True).start()
             return
-        elif t == "catchup":
-            res = job_catchup(p, log, live)
+        elif t == "catchup":                          # can take an hour or more: don't block other jobs
+            def _bgc():
+                try:
+                    r_ = job_catchup(p, log, live); log("finished" + ("" if live else " (dry run)"))
+                    log.flush("done", dict(r_, live=live, approval=how))
+                except Exception as e_:
+                    log(f"FAILED: {e_}"); log.flush("failed", {"error": _clean_err(e_)[:300], "live": live, "approval": how})
+            threading.Thread(target=_bgc, daemon=True).start()
+            return
         elif t == "mon_up":
             res = job_mon_up(p, log, live)
         elif t == "hc":
