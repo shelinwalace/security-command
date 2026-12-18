@@ -8,30 +8,30 @@ Every block says the machine it runs on. Part 1 is the update itself. Parts 2–
 
 **Mac (Terminal, in the folder where you downloaded the two files):**
 ```bash
-scp security-command-13.0.3.tar.gz security-command-13.0.3.tar.gz.sha256 root@192.168.1.100:/root/
+scp security-command-13.0.4.tar.gz security-command-13.0.4.tar.gz.sha256 root@192.168.1.100:/root/
 ```
 
 **Proxmox host (SSH as root):**
 ```bash
-cd /root && strawhats-sc update security-command-13.0.3.tar.gz
+cd /root && strawhats-sc update security-command-13.0.4.tar.gz
 ```
-It checks the checksum, backs up 12.0.2, installs the page on VM 100 and the runner on the host, and checks both come up as 13.0.3. If a step fails it puts 12.0.2 back by itself.
+It checks the checksum, backs up the installed version, installs the page on VM 100 and the runner on the host, and checks both come up as 13.0.4. If a step fails it puts the old version back by itself.
 
 Expected at the end:
 ```
-✓ page 13.0.3 is up
+✓ page 13.0.4 is up
 ✓ all 16 page files served
-✓ runner 13.0.3 active (your modes unchanged; playbooks start in Ask first)
-Security Command 13.0.3 is installed.
+✓ runner 13.0.4 active (your modes unchanged; playbooks start in Ask first)
+Security Command 13.0.4 is installed.
 ```
 
 **Proxmox host: check (separate paste):**
 ```bash
 strawhats-sc status
 ```
-Expected: `installed : 13.0.3`, `runner : active · 13.0.3`, `page : {"ok":true,"version":"13.0.3"}`.
+Expected: `installed : 13.0.4`, `runner : active · 13.0.4`, `page : {"ok":true,"version":"13.0.4"}`.
 
-If anything looks wrong: `strawhats-sc rollback` puts 12.0.2 back (history is kept).
+If anything looks wrong: `strawhats-sc rollback` puts the old version back (history is kept).
 
 **Mac browser:** open security.lab, press **Cmd+Shift+R**, unlock as usual. The sidebar now has 12 sections; sections with several pages have tabs at the top. **Ctrl K** still finds every page.
 
@@ -91,6 +91,9 @@ PY
 systemctl restart strawhats-runner
 ```
 Within 5 minutes **Backups → Welcome back** shows "Outside watchdog · status: up". The key never leaves the host.
+Until the first check runs (up to 5 minutes) it may still say "not connected": that is normal, nothing to fix.
+
+Maintenance mode mutes every alert **except the Watchdog**, so healthchecks.io keeps hearing from the server while you work. Turning maintenance off removes the silence it made; Welcome back lists any silence still active, with a Remove button.
 
 ---
 

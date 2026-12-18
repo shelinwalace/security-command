@@ -6,7 +6,7 @@ It has no power of its own: every change is a job that the host runner checks an
 Run with --demo to use built-in sample data (no Prometheus, Loki or runner needed).
 """
 import base64, hashlib, hmac, ipaddress, json, os, re, secrets, sqlite3, sys, threading, time, urllib.parse, urllib.request
-VERSION = "13.0.3"
+VERSION = "13.0.4"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -491,6 +491,7 @@ def build(raw):
                      "failed_24h": int(round(scalar(raw["login_bad_24h"]) or 0)),
                      "alerts": len(firing), "new_devices": new_devices,
                      "cert_days": cert, "sec_updates": sec_total},
+        "silences": {"rows": am_silences()["rows"], "error": am_silences()["error"]},
         "backups": {"ok": backup_ok, "last_ts": backup_ts, "offsite_ts": offsite_ts,
                     "verify_bad": scalar(raw["verify_bad"]) == 1, "snapshots": scalar(raw["snapshots"]),
                     "streak": streak},
@@ -918,11 +919,11 @@ PUSH_TEXT = {"attacks": "Security event", "logins": "Sign-in activity", "tripwir
              "backups": "Backup status changed", "autopatch": "Updates were installed", "changes": "A watched file changed",
              "devices": "A new device on your network", "health": "A service needs attention", "actions": "An action finished",
              "morning": "Your morning summary is ready", "weekly": "Your weekly report is ready", "hardware": "Hardware warning",
-             "boot": "STRAWHATS has started again"}
+             "boot": "STRAWHATS has started again", "test": "Test notification: notifications are working"}
 
 
 def push_queue(cat, severity):
-    PUSH["latest"].insert(0, {"t": time.time(), "title": "Security Command", "body": PUSH_TEXT.get(cat, "Something needs a look") + ": open to see details",
+    PUSH["latest"].insert(0, {"t": time.time(), "title": "Security Command", "body": PUSH_TEXT.get(cat, "Something needs a look") + ("" if cat == "test" else ": open to see details"),
                               "tag": cat if cat in PUSH_TEXT else "other", "urgent": severity == "critical"})
     del PUSH["latest"][10:]
     if kv_get("push_subs", []) if DBC is not None else False:
@@ -936,9 +937,24 @@ def push_ok_endpoint(ep):
         any(u.hostname == h or (u.hostname or "").endswith("." + h) for h in PUSH_HOSTS)
 
 
+AM_URL = lambda: CFG.get("alertmanager_url", "http://127.0.0.1:9093")
+
+
+def am_api(method, path, body=None, timeout=5):
+    req = urllib.request.Request(AM_URL() + path, data=json.dumps(body).encode() if body is not None else None,
+                                 method=method, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw.strip() else {}
+
+
 def silence(guest, minutes):
     if guest == "all":
-        matchers = [{"name": "alertname", "value": ".+", "isRegex": True, "isEqual": True}]
+        # 13.0.4: everything EXCEPT the Watchdog. The Watchdog pings healthchecks.io (the dead-man's switch);
+        # silencing it during maintenance stopped the pings, so the outside watchdog went quiet too.
+        matchers = [{"name": "alertname", "value": ".+", "isRegex": True, "isEqual": True},
+                    {"name": "alertname", "value": "Watchdog", "isRegex": False, "isEqual": False}]
+        unsilence_maintenance()                                   # a new maintenance window replaces the old one
     else:
         matchers = None
     name = CFG["names"].get(guest) or ((INVENTORY["data"] or {}).get("guests", {}).get(guest, {}).get("name")) or guest
@@ -950,11 +966,63 @@ def silence(guest, minutes):
                        "createdBy": "security-command", "comment": f"maintenance mode {minutes} min"}).encode()
     if DEMO: return True
     try:
-        urllib.request.urlopen(urllib.request.Request(CFG.get("alertmanager_url", "http://127.0.0.1:9093") + "/api/v2/silences",
-                               data=body, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
+        r = am_api("POST", "/api/v2/silences", json.loads(body))
+        if guest == "all" and r.get("silenceID"):
+            ids = [x for x in kv_get("sc_silences", []) if x.get("end", 0) > now][-20:]
+            kv_set("sc_silences", ids + [{"id": str(r["silenceID"])[:64], "end": now + minutes * 60}])
         return True
     except Exception:
         return False
+
+
+SIL_ID = re.compile(r"[0-9a-f-]{8,64}")
+
+
+def unsilence_maintenance():
+    """13.0.4: end every maintenance silence Security Command made: the ones it remembers, and any older one it
+    finds (comment "maintenance mode …", made by security-command). Turning maintenance off used to leave a
+    7-day silence behind, so no alert reached the phone. Never touches silences made by anyone else."""
+    if DEMO: kv_set("sc_silences", []); return 0
+    gone = 0
+    ids = {x.get("id") for x in kv_get("sc_silences", []) if isinstance(x, dict)}
+    try:
+        for sl in am_api("GET", "/api/v2/silences") or []:
+            st = (sl.get("status") or {}).get("state")
+            if st in ("active", "pending") and (sl.get("id") in ids or (sl.get("createdBy") == "security-command"
+                                                and str(sl.get("comment", "")).startswith("maintenance mode"))):
+                ids.add(sl.get("id"))
+    except Exception:
+        pass
+    for i in ids:
+        if not i or not SIL_ID.fullmatch(str(i)): continue
+        try: am_api("DELETE", f"/api/v2/silence/{i}"); gone += 1
+        except Exception: pass
+    kv_set("sc_silences", [])
+    return gone
+
+
+AM_SIL = {"t": 0, "rows": [], "error": None}
+
+
+def am_silences():
+    """Active Alertmanager silences, for the Welcome back check (cached 60 s)."""
+    if time.time() - AM_SIL["t"] < 60: return AM_SIL
+    rows, err = [], None
+    if DEMO:
+        rows = []
+    else:
+        try:
+            for sl in am_api("GET", "/api/v2/silences", timeout=3) or []:
+                if (sl.get("status") or {}).get("state") != "active": continue
+                ms = sl.get("matchers") or []
+                every = any(m.get("name") == "alertname" and m.get("isRegex") and m.get("value") in (".+", ".*") for m in ms)
+                wd_kept = any(m.get("name") == "alertname" and m.get("value") == "Watchdog" and m.get("isEqual") is False for m in ms)
+                rows.append({"id": str(sl.get("id"))[:64], "by": str(sl.get("createdBy", ""))[:40], "comment": str(sl.get("comment", ""))[:80],
+                             "ends": sl.get("endsAt", "")[:20], "all": every, "watchdog": every and not wd_kept})
+        except Exception as e:
+            err = "Alertmanager not reachable"
+    AM_SIL.update(t=time.time(), rows=rows, error=err)
+    return AM_SIL
 
 
 HIDDEN_PARAMS = ("att", "cd", "challenge", "ad", "sig")       # passkey data: never in events, audit text or push messages
@@ -1251,6 +1319,8 @@ def on_job_finished(j, st, r):
         mins = int(p.get("minutes", 0))
         kv_set("maint_until", time.time() + mins * 60 if mins else 0); kv_set("maint_auto", 0)
         if mins: silence("all", mins)
+        else: unsilence_maintenance()
+        AM_SIL["t"] = 0
         add_event("info", "MAINT", f"maintenance mode {'on for ' + str(mins) + ' min' if mins else 'off'}")
     elif t == "ip_lookup" and isinstance(r.get("info"), dict):
         q("INSERT INTO ipinfo(ip, t, data) VALUES(?,?,?) ON CONFLICT(ip) DO UPDATE SET t=excluded.t, data=excluded.data",
@@ -1634,7 +1704,8 @@ def v13_ingest(v):
         silence("all", 120)
         add_event("info", "MAINT", "maintenance mode on while the catch-up runs")
     elif cu.get("state") != "running" and auto:
-        if maint_until() <= kv_get("maint_auto", 0) + 4 * 3600 + 5: kv_set("maint_until", 0)    # still ours: switch it off
+        if maint_until() <= kv_get("maint_auto", 0) + 4 * 3600 + 5:                               # still ours: switch it off
+            kv_set("maint_until", 0); unsilence_maintenance(); AM_SIL["t"] = 0
         kv_set("maint_auto", 0)
         add_event("info", "MAINT", "maintenance mode off: catch-up finished")
     for n in v.get("notices") or []:
@@ -1950,7 +2021,16 @@ class H(BaseHTTPRequestHandler):
                     sid_ = str(d.get("id", ""))
                     kv_set("push_subs", [x for x in kv_get("push_subs", []) if x["id"] != sid_])
                 elif path == "/api/v1/push/test":
-                    push_queue("actions", "warning")
+                    push_queue("test", "info")
+                    return self.json({"ok": True})
+                elif path == "/api/v1/am/unsilence":
+                    # 13.0.4: ending a silence only ever turns alerts back ON, so an unlocked session is enough
+                    sid = str(d.get("id", ""))
+                    if not SIL_ID.fullmatch(sid) or sid not in {r["id"] for r in am_silences()["rows"]}: raise ValueError("unknown silence")
+                    if not DEMO: am_api("DELETE", f"/api/v2/silence/{sid}")
+                    kv_set("sc_silences", [x for x in kv_get("sc_silences", []) if x.get("id") != sid]); AM_SIL["t"] = 0
+                    audit("DONE", f"alert silence {sid[:8]}… removed", None, who, src, "unlocked session")
+                    add_event("info", "MAINT", "an alert silence was removed: alerts reach you again")
                     return self.json({"ok": True})
                 elif path == "/api/v1/welcome/dismiss":
                     kv_set("welcome_dismissed", int(((INVENTORY["data"] or {}).get("v13") or {}).get("boot", {}).get("booted") or 0))

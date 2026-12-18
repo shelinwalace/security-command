@@ -307,7 +307,7 @@ PG.backups = async () => {
   const opts = M.guests.filter(g => !nob.includes(g.id) && g.up).map(g => `<option value="${E(g.id)}">${E(g.title)}</option>`).join('');
   return `${head('Backups', '3-2-1: PBS on site, encrypted copy in Backblaze B2, verified nightly')}
   <div class="grid g5" data-s="margin-bottom:14px">
-   <div class="k"><div class="l">PBS nightly</div><div class="v ${b.ok ? 'ok' : 'rd'}" data-s="font-size:20px">${b.ok ? 'OK' : 'FAILED'}</div><div class="s">${(() => { const o = oldestGuestBackup(); return o ? 'oldest guest ' + E(ago(o.t)) : E(ago(b.last_ts)); })()}</div></div>
+   <div class="k"><div class="l">PBS nightly</div><div class="v ${b.ok ? 'ok' : 'rd'}" data-s="font-size:20px">${b.ok ? 'OK' : 'FAILED'}</div><div class="s">${(() => { const o = oldestGuestBackup(); return o ? (o.t ? 'oldest guest ' + E(ago(o.t)) : E(o.title) + ' has none') : E(ago(b.last_ts)); })()}</div></div>
    <div class="k"><div class="l">Backblaze B2 · encrypted</div><div class="v ${M.checklist[4] && M.checklist[4].ok ? 'ok' : 'am'}" data-s="font-size:20px">${M.checklist[4] && M.checklist[4].ok ? 'OK' : 'OLD'}</div><div class="s">${E(ago(b.offsite_ts))}</div></div>
    <div class="k"><div class="l">Verify</div><div class="v ${b.verify_bad ? 'rd' : ''}">${b.verify_bad ? 'FAILED' : E(b.snapshots ?? '—')}</div><div class="s">${b.verify_bad ? '' : 'snapshots verified OK'}</div></div>
    <div class="k"><div class="l">Streak</div><div class="v">${E(b.streak)}<small> nights</small></div></div></div>
@@ -1012,6 +1012,7 @@ function oldestGuestBackup() {
   return worst;
 }
 const FANLBL = {standard: 'Standard', optimal: 'Optimal', heavyio: 'Heavy IO', full: 'Full'};
+const fanText = hw => hw.custom ? `fans custom ${hw.custom.pct} % until ${hm(hw.custom.until)}` : hw.fan_mode ? `fans ${FANLBL[hw.fan_mode] || hw.fan_mode}` : '';
 const afterHead = (h, extra) => { const i = h.indexOf('<div class="sp">'); const j = i < 0 ? -1 : h.indexOf('</div></div>', i); return j < 0 ? extra + h : h.slice(0, j + 12) + extra + h.slice(j + 12); };
 const tabStrip = page => { const s = SECTIONS.find(x => x[3].includes(page)); if (!s || s[3].length < 2) return '';
   return `<div class="tabsx" role="tablist">${s[3].map(p => `<button role="tab" data-go="${p}" class="${p === page ? 'on' : ''}" aria-selected="${p === page}">${E(TITLE[p] || p)}</button>`).join('')}</div>`; };
@@ -1038,7 +1039,7 @@ PG.more = async () => `${head('More', 'Everything that is not on the tab bar')}
   <section class="card">${SECTIONS.filter(s => !['overview', 'machines', 'backups', 'security'].includes(s[0])).map(s => `<button class="row sect" data-go="${s[3][0]}">${ic(s[2])}<span class="t">${E(s[1])}<div class="d">${E(moreSub(s))}</div></span><span class="mut">›</span></button>`).join('')}</section>`;
 function moreSub(s) {
   const v = V13(), hw = v.hw || {};
-  if (s[0] === 'hardware') return [hw.nvme_c != null ? `NVMe ${hw.nvme_c} °C` : '', hw.fan_mode ? `fans ${FANLBL[hw.fan_mode] || hw.fan_mode}` : ''].filter(Boolean).join(' · ') || 'Sensors, fans, host power';
+  if (s[0] === 'hardware') return [hw.nvme_c != null ? `NVMe ${hw.nvme_c} °C` : '', fanText(hw)].filter(Boolean).join(' · ') || 'Sensors, fans, host power';
   if (s[0] === 'updates') { const n = M.guests.reduce((t, g) => t + (g.up ? g.sec || 0 : 0), M.host.sec || 0); return n ? `${n} security update${n > 1 ? 's' : ''} waiting` : 'Everything up to date'; }
   return s[3].map(p => TITLE[p] || p).join(', ');
 }
@@ -1056,7 +1057,7 @@ PG.overview = async () => {
     <section class="card"><div class="cb"><div class="mut sm">Health · last 7 days</div><div data-s="display:flex;align-items:center;gap:12px"><b class="mono" data-s="font-size:20px;font-weight:500">${sh.length ? E(Math.min(...sh.map(p => p[1] || 0))) + '–' + E(Math.max(...sh.map(p => p[1] || 0))) : '—'}</b>
       ${sh.length > 2 ? `<svg viewBox="0 0 122 40" data-s="width:120px;height:40px;margin-left:auto" role="img" aria-label="Health over the last week"><polyline points="${pts}" fill="none" stroke="#6e6e76" stroke-width="1.6"/></svg>` : ''}</div></div></section>
     <section class="card"><div class="cb"><div class="mut sm">AI VM</div><b data-s="font-size:20px;font-weight:500">${ai.running ? (ai.ready ? 'On' : 'Starting…') : 'Off'}</b><div data-s="margin-top:6px">${ai.running ? `<button class="btn s" data-act="open-ai">Open chat ↗</button> ${jb('Stop', 'ai_power', {action: 'stop'}, 's')}` : jb('Start', 'ai_power', {action: 'start'}, 's')}</div></div></section>
-    <section class="card"><div class="cb"><div class="mut sm">Hardware</div><b class="mono" data-s="font-size:20px;font-weight:500">${hw.nvme_c != null ? E(hw.nvme_c) + ' °C' : '—'}</b><div class="mut sm">NVMe · fans ${E(FANLBL[hw.fan_mode] || hw.fan_mode || '—')}</div></div></section>
+    <section class="card"><div class="cb"><div class="mut sm">Hardware</div><b class="mono" data-s="font-size:20px;font-weight:500">${hw.nvme_c != null ? E(hw.nvme_c) + ' °C' : '—'}</b><div class="mut sm">NVMe · ${E(fanText(hw) || 'fans —')}</div></div></section>
   </div>`;
   return afterHead(h, strip);
 };
@@ -1137,8 +1138,12 @@ function welcomeSteps() {
   const s = [];
   s.push(['services', down.length || apps.length || mon.error ? 'am' : 'ok', 'Services', mon.error ? mon.error : down.length ? `${down.join(', ')} not running` : apps.length ? `${apps.join(', ')} not answering` : `all ${Object.keys(cont).length} monitoring containers and ${((INV.health || {}).checks || []).length} apps up`, down.length ? jb('Start them', 'mon_up', {}, 's') : '']);
   s.push(['watchdog', hc.error ? '' : hc.status === 'paused' ? 'am' : hc.status === 'up' ? 'ok' : 'am', 'Outside watchdog', hc.error ? 'healthchecks.io not connected (see the guide)' : hc.status === 'paused' ? 'paused at healthchecks.io' : 'status: ' + (hc.status || '?'), !hc.error && hc.status === 'paused' ? jb('Resume', 'hc', {action: 'resume'}, 's') : '']);
-  s.push(['backup', age < 26 * 3600 ? 'ok' : 'am', 'Back up all guests', lastT ? (og ? `oldest guest backup ${ago(lastT)} (${og.title})` : 'last backup ' + ago(lastT)) : 'no backup seen', c.state === 'running' ? '<span class="mut sm">running…</span>' : age < 26 * 3600 ? '' : jb('Back up', 'catchup', {what: 'backup'}, 's')]);
+  s.push(['backup', age < 26 * 3600 ? 'ok' : 'am', 'Back up all guests', lastT ? (og ? `oldest guest backup ${ago(lastT)} (${og.title})` : 'last backup ' + ago(lastT)) : og ? `${og.title} has no backup yet` : 'no backup seen', c.state === 'running' ? '<span class="mut sm">running…</span>' : age < 26 * 3600 ? '' : jb('Back up', 'catchup', {what: 'backup'}, 's')]);
   s.push(['sync', oage < 30 * 3600 ? 'ok' : 'am', 'Copy to the off-site store', b.offsite_ts ? (age > 26 * 3600 ? 'back up first, then copy' : 'off-site copy ' + ago(b.offsite_ts)) : 'no off-site copy seen', c.state === 'running' ? '' : oage < 30 * 3600 ? '' : jb('Copy', 'catchup', {what: 'sync'}, 's')]);
+  const sil = ((M.silences || {}).rows) || [];
+  s.push(['silences', sil.length ? (sil.some(x => x.watchdog) ? 'rd' : 'am') : (M.silences || {}).error ? '' : 'ok', 'Alert silences',
+    (M.silences || {}).error ? 'could not read Alertmanager' : sil.length ? sil.map(x => `${x.comment || 'silence'} until ${x.ends.replace('T', ' ').slice(0, 16)}${x.watchdog ? ' · also mutes the dead-man\'s switch' : ''}`).join(' · ') : 'none: every alert reaches you',
+    sil.length ? sil.map(x => `<button class="btn s" data-act="unsilence" data-id="${E(x.id)}">Remove</button>`).join(' ') : '']);
   s.push(['maint', ME.maint_until > now() ? 'am' : 'ok', 'Maintenance mode', ME.maint_until > now() ? 'still on: alerts are muted' : 'off: alerts reach you', ME.maint_until > now() ? jb('Turn off', 'maint', {minutes: 0}, 's') : '']);
   return s;
 }
@@ -1153,9 +1158,9 @@ PG.away = async () => {
   const hc = V13().hc || {}, b = M.backups || {}, og = oldestGuestBackup(), lastT = og ? og.t : b.last_ts, age = lastT ? now() - lastT : 1e9, mo = ME.maint_until > now() + 86400;
   return `${head('Going away', 'Switch STRAWHATS off cleanly so nothing makes a fuss while it is off')}
   <section class="card"><div class="cb"><ol class="steps">
-   ${stepRow(1, age < 12 * 3600 ? 'ok' : 'am', 'Fresh backup', lastT ? 'oldest guest backup ' + ago(lastT) : 'none seen', jb(age < 12 * 3600 ? 'Again' : 'Back up', 'catchup', {what: 'both'}, 's'))}
-   ${stepRow(2, mo ? 'ok' : '', 'Maintenance mode', mo ? 'on until you are back' : 'mutes alerts until you are back (up to 7 days)', mo ? '' : jb('Turn on', 'maint', {minutes: 10080}, 's'))}
-   ${stepRow(3, hc.status === 'paused' ? 'ok' : '', 'Outside watchdog', hc.error ? 'healthchecks.io not connected' : hc.status === 'paused' ? 'paused' : 'pause healthchecks.io', !hc.error && hc.status !== 'paused' ? jb('Pause', 'hc', {action: 'pause'}, 's') : '')}
+   ${stepRow(1, age < 12 * 3600 ? 'ok' : 'am', 'Fresh backup', lastT ? 'oldest guest backup ' + ago(lastT) : og ? `${og.title} has no backup yet` : 'none seen', jb(age < 12 * 3600 ? 'Again' : 'Back up', 'catchup', {what: 'both'}, 's'))}
+   ${stepRow(2, mo ? 'ok' : '', 'Maintenance mode', mo ? 'on until you are back' : 'mutes alerts until you are back (up to 7 days); the dead-man\'s switch keeps running', mo ? '' : jb('Turn on', 'maint', {minutes: 10080}, 's'))}
+   ${stepRow(3, hc.status === 'paused' ? 'ok' : '', 'Outside watchdog', hc.error ? 'healthchecks.io not connected' : hc.status === 'paused' ? 'paused' : 'pause healthchecks.io, so it doesn\'t email you while the server is off', !hc.error && hc.status !== 'paused' ? jb('Pause', 'hc', {action: 'pause'}, 's') : '')}
    ${stepRow(4, 'rd', 'Shut down the host', 'opens the confirm sheet', v13HostBtn('shutdown', 'Shut down…', 's d'))}
   </ol></div></section>
   <div class="banner" data-s="margin-top:14px"><div class="dot"></div><div class="t"><b>When you are back</b><div class="d">Power on from the BMC page (via the EdgeRouter), then open this app: the Welcome back checklist appears by itself.</div></div></div>
@@ -1266,6 +1271,7 @@ document.addEventListener('click', async e => {
     const w = window.open(u, '_blank'); if (w) { try { w.opener = null; } catch (e) {} } else location.href = u;
   }
   if (k === 'hard-reload') location.reload();
+  if (k === 'unsilence') { await pageAction('/api/v1/am/unsilence', {id: d.id}, 'Silence removed: alerts reach you again'); await refresh(true); route(true); }
   if (k === 'reload-page') { Object.keys(CACHE).forEach(x => { if (!x.startsWith('_')) delete CACHE[x]; }); await loadMe().catch(() => {}); route(true); }
   if (k === 'fan-mode') runJob('fan_mode', {mode: d.mode}, {noUndo: true});
   if (k === 'fan-custom') { const v = await fanBox(); if (v) runJob('fan_custom', v, {noUndo: true}); }
@@ -1276,6 +1282,7 @@ document.addEventListener('click', async e => {
     a.disabled = true;
     const st = welcomeSteps().filter(x => x[1] !== 'ok' && x[4]), steps = [];
     for (const x of st) {
+      if (x[0] === 'silences') { for (const r of ((M.silences || {}).rows || [])) await pageAction('/api/v1/am/unsilence', {id: r.id}, 'Silence removed'); }
       if (x[0] === 'services') steps.push(['mon_up', {}]);
       if (x[0] === 'watchdog') steps.push(['hc', {action: 'resume'}]);
       if (x[0] === 'maint') steps.push(['maint', {minutes: 0}]);
@@ -1334,6 +1341,27 @@ async function refresh(force) {
   setInterval(() => { if (!document.hidden) refresh(false); }, 20000);
   setInterval(drawTop, 15000);
   setInterval(() => { if (!document.hidden) loadMe().catch(() => {}); }, 60000);
+  // 13.0.4: pull down at the top of a page to refresh (the Home Screen app has no browser refresh)
+  (() => {
+    const v = $('#view'); if (!v || !matchMedia('(pointer:coarse)').matches) return;
+    const ind = document.createElement('div'); ind.id = 'ptr'; ind.setAttribute('aria-hidden', 'true'); v.parentNode.insertBefore(ind, v);
+    let y0 = null, dy = 0, busy = false;
+    v.addEventListener('touchstart', e => { y0 = v.scrollTop <= 0 && !busy ? e.touches[0].clientY : null; dy = 0; }, {passive: true});
+    v.addEventListener('touchmove', e => {
+      if (y0 === null) return; dy = Math.max(0, e.touches[0].clientY - y0);
+      if (dy > 4 && v.scrollTop <= 0) { ind.className = 'show'; ind.textContent = dy > 80 ? 'Release to refresh' : 'Pull to refresh'; ind.style.height = Math.min(dy * 0.5, 56) + 'px'; }
+    }, {passive: true});
+    v.addEventListener('touchend', async () => {
+      if (y0 === null) return; y0 = null;
+      if (dy > 80 && !busy) {
+        busy = true; ind.textContent = 'Refreshing…'; ind.style.height = '40px';
+        Object.keys(CACHE).forEach(x => { if (!x.startsWith('_')) delete CACHE[x]; });
+        try { await loadMe(); await refresh(true); route(true); } catch (e) {}
+        busy = false;
+      }
+      ind.className = ''; ind.style.height = '0px';
+    }, {passive: true});
+  })();
   // 13.0.1: the phone freezes the app in the background; catch up the moment it is opened again
   const back = () => { if (!document.hidden && now() - LASTREF > 5) loadMe().then(() => refresh(false)).catch(() => {}); };
   document.addEventListener('visibilitychange', back); window.addEventListener('pageshow', back); window.addEventListener('focus', back);

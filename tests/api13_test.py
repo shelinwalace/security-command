@@ -79,6 +79,9 @@ s, r = post("/api/v1/push/subscribe", {"endpoint": "https://web.push.apple.com.e
 s, r = post("/api/v1/push/subscribe", {"endpoint": "https://web.push.apple.com/QGx" + "a" * 40, "name": "iPhone"}, csrf); check("push subscribe ok", s == 200, r)
 s, subs = get("/api/v1/push/subs"); check("subs list hides endpoints", subs.get("rows") and "endpoint" not in json.dumps(subs["rows"]) and "QGx" not in json.dumps(subs), subs)
 s, r = post("/api/v1/push/test", {}, csrf); check("push test queued", s == 200, r)
+s, r = get("/api/v1/push/latest"); check("test push says it is a test", "Test notification" in json.dumps(r), r)
+s, r = post("/api/v1/am/unsilence", {"id": "abcd1234-0000"}, csrf); check("unknown silence can't be removed", s == 400, (s, r))
+s, r = post("/api/v1/am/unsilence", {"id": "../../x"}, csrf); check("bad silence id refused", s == 400, (s, r))
 s, r = post("/api/v1/push/unsubscribe", {"id": subs["rows"][0]["id"]}, csrf); check("push unsubscribe", s == 200, r)
 
 # ext tokens

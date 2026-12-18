@@ -12,7 +12,7 @@ Modes per module live in /etc/strawhats-runner/config.json: off | dry | live.
 """
 import base64, hashlib, hmac, json, os, re, secrets, shutil, struct, subprocess, sys, threading, time
 import calendar, glob, ipaddress, socket, ssl, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
-VERSION = "13.0.3"
+VERSION = "13.0.4"
 
 ETC = os.environ.get("RUNNER_ETC", "/etc/strawhats-runner")
 CONF_FILE = os.path.join(ETC, "config.json")
@@ -1848,7 +1848,7 @@ def build_inventory(gs):
                         "tailscale": bool(_secret("ts-oauth.id")), "abuseipdb": bool(_secret("abuseipdb.key")),
                         "hibp": bool(_secret("hibp.key")), "ipmi": bool(shutil.which("ipmitool")) or FAKE},
         "time": time.time(), "modes": CONF["modes"], "locked_until": RSTATE.get("locked_until", 0),
-        "policy": {"guided_updates": CONF["guided_updates"], "no_stop": CONF["no_stop"], "no_backup": CONF["no_backup"]},
+        "policy": {"guided_updates": CONF["guided_updates"], "no_stop": CONF["no_stop"], "no_backup": no_backup_ids()},
         "guests": {gid: dict(g, snapshots=snapshots(gid, g),
                              backups=[{"time": x["time"], "size": x["size"]} for x in b.get(gid, [])[-10:]],
                              backup_count=len(b.get(gid, [])),
@@ -2285,6 +2285,30 @@ def collect_pbs(force=False):
     except Exception as e:
         out["error"] = _clean_err(e)[:200]
     V13["pbs"] = out; V13T["pbs"] = time.time()
+
+
+def no_backup_ids():
+    """13.0.4: guests that are not backed up by design = the runner's own list + the nightly job's exclude list
+    (e.g. the decoy LXC 120). Read from /etc/pve/jobs.cfg so a guest excluded later is handled by itself."""
+    ids = set(str(x) for x in CONF["no_backup"])
+    try:
+        jid = str(CONF["backup_job"])
+        txt = open("/etc/pve/jobs.cfg").read() if not FAKE else "vzdump: nightly-pbs\n\tall 1\n\texclude 105,120\n"
+        cur, allg, exc, vmids = None, False, "", None
+        for l in txt.splitlines():
+            m = re.match(r"^vzdump:\s*(\S+)", l)
+            if m: cur = m.group(1); continue
+            if cur == jid and l[:1] in ("\t", " ") and l.strip():
+                k, _, v = l.strip().partition(" ")
+                if k == "all": allg = v.strip() == "1"
+                elif k == "exclude": exc = v.strip()
+                elif k == "vmid": vmids = v.strip()
+        if allg and re.fullmatch(r"[0-9,]{0,200}", exc): ids |= {x for x in exc.split(",") if x}
+        if not allg and vmids and re.fullmatch(r"[0-9,]{1,200}", vmids):
+            ids |= {g for g in guests() if g not in vmids.split(",")}          # a fixed list: every other guest is excluded
+    except Exception:
+        pass
+    return sorted(ids)
 
 
 def vzdump_args():
@@ -2796,7 +2820,7 @@ def job_power(p, g, log, live):
 
 def job_backup(p, g, log, live):
     gid = p["guest"]
-    if gid in CONF["no_backup"]: raise RuntimeError(f"guest {gid} is not backed up (by design)")
+    if gid in no_backup_ids(): raise RuntimeError(f"guest {gid} is not backed up (by design, excluded from the nightly job)")
     args = ["vzdump", gid, "--storage", CONF["backup_storage"], "--mode", "snapshot", "--notes-template", "security command {{guestname}}"]
     log("back up now to " + CONF["backup_storage"])
     if live: host_job(args, log, 7200, "backup")
